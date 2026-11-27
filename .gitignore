@@ -1,0 +1,35 @@
+# Python virtual environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Frontend / Node
+node_modules/
+web/dist/
+web/.vite/
+npm-debug.log*
+
+# Built / bundled artifacts
+server/lanzapper/static/
+dist/
+build/
+*.spec
+
+# Environment, secrets & local verification outputs
+.env
+.env.*
+screenshots/
+
+# OS & Editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
