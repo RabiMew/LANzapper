@@ -1,15 +1,24 @@
 import { useState, type FormEvent } from 'react';
-import { Delete, KeyRound, Lock, Zap } from 'lucide-react';
+import { Delete, KeyRound, Lock, Monitor, Moon, Sun, Zap } from 'lucide-react';
+import type { ThemeMode } from '../types/protocol';
+import { formatThemeModeLabel } from '../utils/format';
 import { hapticTap } from '../utils/haptics';
 
 interface LoginScreenProps {
   error: string | null;
+  themeMode?: ThemeMode;
+  onCycleTheme?: () => void;
   onVerify: (credentials: { pin?: string; token?: string }) => Promise<boolean>;
 }
 
 const KEYPAD_KEYS = ['1', '2', '3', '4', '5', '6', '7', '8', '9'];
 
-export function LoginScreen({ error, onVerify }: LoginScreenProps) {
+export function LoginScreen({
+  error,
+  themeMode = 'system',
+  onCycleTheme,
+  onVerify,
+}: LoginScreenProps) {
   const [mode, setMode] = useState<'pin' | 'token'>('pin');
   const [pin, setPin] = useState('');
   const [tokenInput, setTokenInput] = useState('');
@@ -52,14 +61,34 @@ export function LoginScreen({ error, onVerify }: LoginScreenProps) {
     setSubmitting(false);
   };
 
+  const ThemeIcon = themeMode === 'light' ? Sun : themeMode === 'dark' ? Moon : Monitor;
+
   return (
-    <div className="flex h-[100dvh] w-full flex-col items-center justify-between bg-black px-6 py-8 safe-top safe-bottom">
-      <div className="flex flex-col items-center pt-4 text-center">
-        <div className="mb-4 flex h-16 w-16 items-center justify-center rounded-2xl border border-indigo-400/25 bg-indigo-500/10 shadow-violet-glow">
-          <Zap className="h-8 w-8 text-indigo-400" />
+    <div className="relative flex h-[100dvh] w-full flex-col items-center justify-between bg-lz-bg px-6 py-8 text-lz-text safe-top safe-bottom">
+      {/* Top-right Quick Theme Switcher */}
+      {onCycleTheme && (
+        <div className="absolute right-4 top-4 safe-top">
+          <button
+            type="button"
+            onClick={() => {
+              hapticTap(10);
+              onCycleTheme();
+            }}
+            aria-label={`切换主题，当前：${formatThemeModeLabel(themeMode)}`}
+            className="tactile inline-flex h-9 items-center gap-1.5 rounded-full border border-[var(--lz-border)] bg-lz-surface px-3 text-xs font-medium text-lz-secondary shadow-card-subtle hover:text-lz-text"
+          >
+            <ThemeIcon className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+            <span>{formatThemeModeLabel(themeMode)}</span>
+          </button>
         </div>
-        <h1 className="text-xl font-semibold tracking-tight text-zinc-100">LANzapper</h1>
-        <p className="mt-1 text-xs text-zinc-400">
+      )}
+
+      <div className="flex flex-col items-center pt-6 text-center">
+        <div className="mb-4 flex h-16 w-16 items-center justify-center rounded-2xl border border-indigo-500/25 bg-indigo-50 shadow-violet-glow dark:border-indigo-400/25 dark:bg-indigo-500/10">
+          <Zap className="h-8 w-8 text-indigo-600 dark:text-indigo-400" />
+        </div>
+        <h1 className="text-xl font-semibold tracking-tight text-lz-text">LANzapper</h1>
+        <p className="mt-1 text-xs text-lz-secondary">
           {mode === 'pin' ? '输入电脑端显示的 4 位配对 PIN 码' : '输入电脑端生成的连接 Token'}
         </p>
       </div>
@@ -78,8 +107,8 @@ export function LoginScreen({ error, onVerify }: LoginScreenProps) {
                     key={idx}
                     className={`flex h-14 w-12 items-center justify-center rounded-2xl border text-xl font-semibold transition-all ${
                       filled
-                        ? 'border-indigo-400/60 bg-indigo-500/15 text-indigo-200 shadow-violet-glow'
-                        : 'border-white/10 bg-[#121212] text-zinc-600'
+                        ? 'border-indigo-500/60 bg-indigo-50 text-indigo-700 shadow-violet-glow dark:border-indigo-400/60 dark:bg-indigo-500/15 dark:text-indigo-200'
+                        : 'border-[var(--lz-border)] bg-lz-surface text-lz-muted shadow-card-subtle'
                     }`}
                   >
                     {filled ? '•' : ''}
@@ -89,7 +118,7 @@ export function LoginScreen({ error, onVerify }: LoginScreenProps) {
             </div>
 
             {error && (
-              <p role="alert" className="mb-4 text-center text-xs text-rose-400">
+              <p role="alert" className="mb-4 text-center text-xs font-medium text-rose-600 dark:text-rose-400">
                 {error}
               </p>
             )}
@@ -101,7 +130,7 @@ export function LoginScreen({ error, onVerify }: LoginScreenProps) {
                   type="button"
                   disabled={submitting}
                   onClick={() => void handleDigit(digit)}
-                  className="tactile flex h-14 items-center justify-center rounded-2xl border border-white/[0.08] bg-[#121212] text-xl font-medium text-zinc-100 active:bg-[#1E1E24] disabled:opacity-50"
+                  className="tactile flex h-14 items-center justify-center rounded-2xl border border-[var(--lz-border)] bg-lz-surface text-xl font-medium text-lz-text shadow-card-subtle active:bg-lz-elevated disabled:opacity-50"
                 >
                   {digit}
                 </button>
@@ -110,7 +139,7 @@ export function LoginScreen({ error, onVerify }: LoginScreenProps) {
                 type="button"
                 disabled={submitting}
                 onClick={handleClear}
-                className="tactile flex h-14 items-center justify-center rounded-2xl border border-white/[0.06] bg-[#0B0B0D] text-xs font-medium text-zinc-400 active:bg-[#18181B]"
+                className="tactile flex h-14 items-center justify-center rounded-2xl border border-[var(--lz-border)] bg-lz-elevated text-xs font-medium text-lz-secondary active:bg-slate-200 dark:bg-[#0B0B0D] dark:active:bg-[#18181B]"
               >
                 清空
               </button>
@@ -118,7 +147,7 @@ export function LoginScreen({ error, onVerify }: LoginScreenProps) {
                 type="button"
                 disabled={submitting}
                 onClick={() => void handleDigit('0')}
-                className="tactile flex h-14 items-center justify-center rounded-2xl border border-white/[0.08] bg-[#121212] text-xl font-medium text-zinc-100 active:bg-[#1E1E24] disabled:opacity-50"
+                className="tactile flex h-14 items-center justify-center rounded-2xl border border-[var(--lz-border)] bg-lz-surface text-xl font-medium text-lz-text shadow-card-subtle active:bg-lz-elevated disabled:opacity-50"
               >
                 0
               </button>
@@ -127,7 +156,7 @@ export function LoginScreen({ error, onVerify }: LoginScreenProps) {
                 disabled={submitting}
                 onClick={handleBackspace}
                 aria-label="退格"
-                className="tactile flex h-14 items-center justify-center rounded-2xl border border-white/[0.06] bg-[#0B0B0D] text-zinc-300 active:bg-[#18181B]"
+                className="tactile flex h-14 items-center justify-center rounded-2xl border border-[var(--lz-border)] bg-lz-elevated text-lz-secondary active:bg-slate-200 dark:bg-[#0B0B0D] dark:text-zinc-300 dark:active:bg-[#18181B]"
               >
                 <Delete className="h-5 w-5" />
               </button>
@@ -135,8 +164,8 @@ export function LoginScreen({ error, onVerify }: LoginScreenProps) {
           </>
         ) : (
           <form onSubmit={handleTokenSubmit} className="space-y-4">
-            <div className="rounded-2xl border border-white/10 bg-[#121212] p-3">
-              <label htmlFor="token-input" className="mb-1.5 block text-xs text-zinc-400">
+            <div className="rounded-2xl border border-[var(--lz-border)] bg-lz-surface p-3 shadow-card-subtle">
+              <label htmlFor="token-input" className="mb-1.5 block text-xs text-lz-secondary">
                 访问 Token
               </label>
               <input
@@ -148,12 +177,12 @@ export function LoginScreen({ error, onVerify }: LoginScreenProps) {
                 placeholder="例如 k9x2m7"
                 value={tokenInput}
                 onChange={(e) => setTokenInput(e.target.value)}
-                className="w-full rounded-xl border border-white/10 bg-black px-3.5 py-3 text-sm text-zinc-100 outline-none focus:border-indigo-400/60"
+                className="w-full rounded-xl border border-[var(--lz-border)] bg-lz-elevated px-3.5 py-3 text-sm text-lz-text placeholder:text-lz-muted outline-none focus:border-indigo-500 dark:bg-black dark:focus:border-indigo-400/60"
               />
             </div>
 
             {error && (
-              <p role="alert" className="text-center text-xs text-rose-400">
+              <p role="alert" className="text-center text-xs font-medium text-rose-600 dark:text-rose-400">
                 {error}
               </p>
             )}
@@ -161,7 +190,7 @@ export function LoginScreen({ error, onVerify }: LoginScreenProps) {
             <button
               type="submit"
               disabled={submitting || !tokenInput.trim()}
-              className="tactile flex h-12 w-full items-center justify-center gap-2 rounded-2xl bg-indigo-500/90 text-sm font-medium text-white shadow-violet-glow disabled:opacity-40"
+              className="tactile flex h-12 w-full items-center justify-center gap-2 rounded-2xl bg-indigo-600 text-sm font-medium text-white shadow-violet-glow disabled:opacity-40 dark:bg-indigo-500/90"
             >
               <KeyRound className="h-4 w-4" />
               <span>{submitting ? '正在验证…' : '验证并连接'}</span>
@@ -177,16 +206,16 @@ export function LoginScreen({ error, onVerify }: LoginScreenProps) {
             hapticTap(10);
             setMode((prev) => (prev === 'pin' ? 'token' : 'pin'));
           }}
-          className="tactile inline-flex items-center gap-1.5 rounded-full border border-white/[0.08] bg-[#121212] px-4 py-2 text-xs text-zinc-300"
+          className="tactile inline-flex items-center gap-1.5 rounded-full border border-[var(--lz-border)] bg-lz-surface px-4 py-2 text-xs font-medium text-lz-secondary shadow-card-subtle hover:text-lz-text"
         >
           {mode === 'pin' ? (
             <>
-              <KeyRound className="h-3.5 w-3.5 text-indigo-400" />
+              <KeyRound className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
               <span>改用 Token 登录</span>
             </>
           ) : (
             <>
-              <Lock className="h-3.5 w-3.5 text-indigo-400" />
+              <Lock className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
               <span>改用 4 位 PIN 码</span>
             </>
           )}

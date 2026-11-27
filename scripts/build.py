@@ -42,12 +42,17 @@ PYINSTALLER_HIDDEN_IMPORTS = [
     "pystray._win32",
     "PIL._tkinter_finder",
     "lanzapper.adapters.manager",
+    "lanzapper.adapters.browser",
     "lanzapper.adapters.keysim",
+    "lanzapper.adapters.kodi",
+    "lanzapper.adapters.mpc",
     "lanzapper.adapters.mpv_ipc",
     "lanzapper.adapters.potplayer",
+    "lanzapper.adapters.process",
     "lanzapper.adapters.vlc",
     "lanzapper.adapters.win32_audio",
     "lanzapper.adapters.win32_input",
+    "lanzapper.adapters.win32_process",
 ]
 
 

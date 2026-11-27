@@ -7,13 +7,13 @@ import ctypes
 import logging
 import sys
 import threading
-from typing import Sequence
+from typing import Any, Sequence
 
 import uvicorn
 
 from lanzapper import __version__
 from lanzapper.auth import AuthManager
-from lanzapper.config import AppConfig, load_config
+from lanzapper.config import VALID_THEMES, AppConfig, load_config
 from lanzapper.network import (
     NetworkInterface,
     build_connect_url,
@@ -138,7 +138,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--adapter",
         choices=list(VALID_ADAPTER_MODES),
         default=None,
-        help="Player adapter mode (auto/mpv/potplayer/vlc/keysim)",
+        help=f"Player adapter mode ({'/'.join(VALID_ADAPTER_MODES)})",
+    )
+    parser.add_argument(
+        "--theme",
+        choices=list(VALID_THEMES),
+        default=None,
+        help="UI theme preference (system/light/dark)",
     )
     parser.add_argument("--ip", default=None, help="Preferred LAN IP address for QR code")
     parser.add_argument("--open-qr", action="store_true", help="Open the desktop QR popup on startup")
@@ -158,6 +164,8 @@ def build_runtime_config(args: argparse.Namespace) -> AppConfig:
         config.apply_cli_override("require_auth", False)
     if args.adapter is not None:
         config.apply_cli_override("adapter_mode", args.adapter)
+    if getattr(args, "theme", None) is not None:
+        config.apply_cli_override("theme", args.theme)
     if args.ip is not None:
         config.apply_cli_override("preferred_ip", args.ip)
     return config
@@ -232,6 +240,36 @@ def cli(argv: Sequence[str] | None = None) -> int:
             except Exception as exc:
                 logger.warning("Failed to switch adapter mode to %s: %s", mode, exc)
 
+    def list_processes() -> list[dict[str, Any]]:
+        adapter_mgr = app.state.adapter_manager
+        if hasattr(adapter_mgr, "list_processes"):
+            try:
+                return list(adapter_mgr.list_processes())
+            except Exception as exc:
+                logger.warning("Failed to list running processes: %s", exc)
+        return []
+
+    def get_selected_process() -> dict[str, Any] | None:
+        adapter_mgr = app.state.adapter_manager
+        if hasattr(adapter_mgr, "get_selected_process"):
+            try:
+                return adapter_mgr.get_selected_process()
+            except Exception as exc:
+                logger.warning("Failed to get selected process: %s", exc)
+        return None
+
+    def on_select_process(
+        pid: int | None,
+        hwnd: int | None = None,
+        exe_name: str | None = None,
+    ) -> None:
+        adapter_mgr = app.state.adapter_manager
+        if hasattr(adapter_mgr, "select_process"):
+            try:
+                adapter_mgr.select_process(pid=pid, hwnd=hwnd, exe_name=exe_name)
+            except Exception as exc:
+                logger.warning("Failed to bind target process (pid=%s): %s", pid, exc)
+
     def on_quit() -> None:
         server.should_exit = True
 
@@ -241,6 +279,9 @@ def cli(argv: Sequence[str] | None = None) -> int:
         pin=auth.pin,
         require_auth=auth.require_auth,
         on_select_adapter=on_select_adapter,
+        list_processes=list_processes,
+        get_selected_process=get_selected_process,
+        on_select_process=on_select_process,
         on_quit=on_quit,
     )
 

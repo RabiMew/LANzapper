@@ -1,3 +1,5 @@
+import type { ProcessCategory, ProcessInfo, ThemeMode } from '../types/protocol';
+
 export function formatTime(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) {
     return '00:00';
@@ -64,18 +66,57 @@ export function formatSeekDelta(seconds: number): string {
 
 export function formatAdapterName(adapter: string): string {
   switch (adapter?.toLowerCase()) {
+    case 'auto':
+      return '智能自动';
+    case 'browser':
+      return '浏览器';
     case 'mpv':
       return 'MPV';
     case 'potplayer':
       return 'PotPlayer';
+    case 'mpc':
+      return 'MPC';
     case 'vlc':
       return 'VLC';
+    case 'kodi':
+      return 'Kodi';
+    case 'process':
+      return '指定进程';
     case 'keysim':
       return '全局模拟';
-    case 'auto':
-      return '智能自动';
     default:
       return adapter || '未连接';
+  }
+}
+
+export function formatProcessCategory(category: ProcessCategory): string {
+  switch (category) {
+    case 'player':
+      return '播放器';
+    case 'browser':
+      return '浏览器';
+    default:
+      return '窗口';
+  }
+}
+
+export function formatProcessShortName(proc?: ProcessInfo | null): string {
+  if (!proc) return '指定进程';
+  const exe = (proc.exeName || '').trim();
+  if (exe) return exe;
+  const title = (proc.title || '').trim();
+  if (title) return title;
+  return `PID ${proc.pid}`;
+}
+
+export function formatThemeModeLabel(mode: ThemeMode): string {
+  switch (mode) {
+    case 'light':
+      return '亮色';
+    case 'dark':
+      return '暗色';
+    default:
+      return '跟随系统';
   }
 }
 

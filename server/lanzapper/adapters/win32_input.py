@@ -150,6 +150,7 @@ VK_MAP: dict[str, int] = {
     ";": 0xBA,
     "semicolon": 0xBA,
     "=": 0xBB,
+    "+": 0xBB,
     "equal": 0xBB,
     "plus": 0xBB,
     ",": 0xBC,

@@ -227,10 +227,10 @@ export function TouchpadTab({
         onPointerMove={handlePointerMove}
         onPointerUp={(e) => handlePointerUpOrCancel(e, false)}
         onPointerCancel={(e) => handlePointerUpOrCancel(e, true)}
-        className="touchpad-grid relative min-h-[160px] flex-1 touch-none overflow-hidden rounded-3xl border border-white/[0.08] bg-[#09090C]"
+        className="touchpad-grid relative min-h-[160px] flex-1 touch-none overflow-hidden rounded-3xl border border-[var(--lz-border)] bg-lz-pad shadow-soft-ring"
       >
         <div className="pointer-events-none absolute inset-x-0 top-3 flex justify-center">
-          <span className="rounded-full border border-white/[0.06] bg-black/60 px-3 py-1 text-[10px] text-zinc-500">
+          <span className="rounded-full border border-[var(--lz-border)] bg-white/85 px-3 py-1 text-[10px] font-medium text-lz-secondary backdrop-blur-sm dark:bg-black/60 dark:text-zinc-500">
             单指移动/点击 · 双指滚动/右键
           </span>
         </div>
@@ -241,7 +241,7 @@ export function TouchpadTab({
             style={{ left: ripple.x, top: ripple.y }}
             className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2"
           >
-            <div className="h-12 w-12 rounded-full border border-indigo-400/70 bg-indigo-400/20 animate-pulse-ring" />
+            <div className="h-12 w-12 rounded-full border border-indigo-500/70 bg-indigo-500/20 animate-pulse-ring dark:border-indigo-400/70 dark:bg-indigo-400/20" />
           </div>
         )}
       </div>
@@ -255,7 +255,7 @@ export function TouchpadTab({
               hapticTap(14);
               onSendFireAndForget('mouse_click', { button: 'left' });
             }}
-            className="tactile flex h-12 items-center justify-center rounded-2xl border border-white/[0.08] bg-[#121212] text-sm font-medium text-zinc-200 active:bg-[#1E1E24]"
+            className="tactile flex h-12 items-center justify-center rounded-2xl border border-[var(--lz-border)] bg-lz-surface text-sm font-medium text-lz-text shadow-card-subtle active:bg-lz-elevated"
           >
             左键点击
           </button>
@@ -265,14 +265,14 @@ export function TouchpadTab({
               hapticTap(14);
               onSendFireAndForget('mouse_click', { button: 'right' });
             }}
-            className="tactile flex h-12 items-center justify-center rounded-2xl border border-white/[0.08] bg-[#121212] text-sm font-medium text-zinc-200 active:bg-[#1E1E24]"
+            className="tactile flex h-12 items-center justify-center rounded-2xl border border-[var(--lz-border)] bg-lz-surface text-sm font-medium text-lz-text shadow-card-subtle active:bg-lz-elevated"
           >
             右键菜单
           </button>
         </div>
 
-        <div className="flex items-center gap-3 rounded-2xl border border-white/[0.08] bg-[#0D0D10] px-3.5 py-2">
-          <span className="shrink-0 text-[11px] text-zinc-400">灵敏度</span>
+        <div className="flex items-center gap-3 rounded-2xl border border-[var(--lz-border)] bg-lz-card px-3.5 py-2 shadow-card-subtle">
+          <span className="shrink-0 text-[11px] text-lz-secondary">灵敏度</span>
           <input
             type="range"
             aria-label="触控板灵敏度"
@@ -283,30 +283,30 @@ export function TouchpadTab({
             onChange={(e) => onSensitivityChange(Number(e.target.value))}
             className="oled-slider flex-1"
           />
-          <span className="w-9 shrink-0 text-right text-xs font-medium tabular-nums text-indigo-300">
+          <span className="w-9 shrink-0 text-right text-xs font-medium tabular-nums text-indigo-600 dark:text-indigo-300">
             {sensitivity.toFixed(1)}x
           </span>
         </div>
       </div>
 
       {/* Soft Keyboard & Shortcut Pills */}
-      <div className="shrink-0 space-y-2 rounded-2xl border border-white/[0.08] bg-[#0D0D10] p-2.5">
+      <div className="shrink-0 space-y-2 rounded-2xl border border-[var(--lz-border)] bg-lz-card p-2.5 shadow-card-subtle">
         <form onSubmit={handleSendText} className="flex items-center gap-2">
-          <div className="flex min-w-0 flex-1 items-center gap-2 rounded-xl border border-white/10 bg-black px-3">
-            <Keyboard className="h-4 w-4 shrink-0 text-zinc-500" />
+          <div className="flex min-w-0 flex-1 items-center gap-2 rounded-xl border border-[var(--lz-border)] bg-lz-elevated px-3 dark:bg-black">
+            <Keyboard className="h-4 w-4 shrink-0 text-lz-muted" />
             <input
               type="text"
               aria-label="输入文字发送到电脑"
               placeholder="输入搜索词或文字发送至 PC…"
               value={textInput}
               onChange={(e) => setTextInput(e.target.value)}
-              className="h-10 w-full bg-transparent text-xs text-zinc-100 placeholder-zinc-600 outline-none"
+              className="h-10 w-full bg-transparent text-xs text-lz-text placeholder:text-lz-muted outline-none"
             />
           </div>
           <button
             type="submit"
             disabled={!textInput.trim()}
-            className="tactile flex h-10 shrink-0 items-center gap-1.5 rounded-xl bg-indigo-500/90 px-3.5 text-xs font-medium text-white disabled:opacity-40"
+            className="tactile flex h-10 shrink-0 items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 text-xs font-medium text-white disabled:opacity-40 dark:bg-indigo-500/90"
           >
             <Send className="h-3.5 w-3.5" />
             <span>发送</span>
@@ -319,7 +319,7 @@ export function TouchpadTab({
               key={item.label}
               type="button"
               onClick={() => handleShortcut(item)}
-              className="tactile flex h-8 min-w-[44px] items-center justify-center rounded-lg border border-white/[0.08] bg-[#18181B] px-2.5 text-[11px] font-medium text-zinc-200 active:bg-indigo-500/20 active:text-indigo-200"
+              className="tactile flex h-8 min-w-[44px] items-center justify-center rounded-lg border border-[var(--lz-border)] bg-lz-elevated px-2.5 text-[11px] font-medium text-lz-text active:bg-indigo-500/20 active:text-indigo-700 dark:active:text-indigo-200"
             >
               {item.label}
             </button>

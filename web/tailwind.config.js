@@ -1,12 +1,13 @@
 /** @type {import('tailwindcss').Config} */
 export default {
+  darkMode: 'class',
   content: ['./index.html', './src/**/*.{js,ts,jsx,tsx}'],
   theme: {
     extend: {
       colors: {
         oled: {
           bg: '#000000',
-          surface: '#121212',
+          surface: '#111114',
           elevated: '#18181B',
           card: '#0D0D10',
           accent: '#818CF8',
@@ -14,10 +15,22 @@ export default {
           warn: '#FBBF24',
           danger: '#FB7185',
         },
+        lz: {
+          bg: 'var(--lz-bg)',
+          surface: 'var(--lz-surface)',
+          elevated: 'var(--lz-elevated)',
+          card: 'var(--lz-card)',
+          pad: 'var(--lz-pad)',
+          text: 'var(--lz-text)',
+          secondary: 'var(--lz-text-secondary)',
+          muted: 'var(--lz-text-muted)',
+          accent: 'var(--lz-accent)',
+        },
       },
       boxShadow: {
-        'violet-glow': '0 0 28px -4px rgba(129, 140, 248, 0.35)',
-        'soft-ring': 'inset 0 1px 0 0 rgba(255, 255, 255, 0.06)',
+        'violet-glow': 'var(--lz-accent-glow)',
+        'soft-ring': 'var(--lz-pad-ring)',
+        'card-subtle': 'var(--lz-card-shadow)',
       },
       keyframes: {
         'pulse-ring': {

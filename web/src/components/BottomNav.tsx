@@ -17,7 +17,7 @@ export function BottomNav({ activeTab, onChange }: BottomNavProps) {
   return (
     <nav
       aria-label="主导航"
-      className="shrink-0 border-t border-white/[0.08] bg-black/95 px-4 pt-1.5 safe-bottom"
+      className="shrink-0 border-t border-[var(--lz-border)] bg-lz-surface/95 px-4 pt-1.5 backdrop-blur-md dark:bg-black/95 safe-bottom"
     >
       <div className="mx-auto grid max-w-md grid-cols-3 gap-2">
         {TABS.map(({ id, label, icon: Icon }) => {
@@ -36,8 +36,8 @@ export function BottomNav({ activeTab, onChange }: BottomNavProps) {
               }}
               className={`tactile flex min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-2xl py-1.5 ${
                 active
-                  ? 'bg-indigo-500/15 text-indigo-300'
-                  : 'text-zinc-500 hover:text-zinc-300'
+                  ? 'bg-indigo-50 text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300'
+                  : 'text-lz-muted hover:text-lz-text'
               }`}
             >
               <Icon className="h-5 w-5" />

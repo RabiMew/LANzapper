@@ -6,7 +6,10 @@ import {
   formatCountdown,
   formatDelay,
   formatFileSize,
+  formatProcessCategory,
+  formatProcessShortName,
   formatSeekDelta,
+  formatThemeModeLabel,
   formatTime,
 } from './format';
 
@@ -44,10 +47,40 @@ describe('format utilities', () => {
     expect(formatSeekDelta(-120)).toBe('-2m');
   });
 
-  it('formats adapter display names and media titles', () => {
+  it('formats expanded adapter display names, processes, theme labels, and media titles', () => {
+    expect(formatAdapterName('auto')).toBe('智能自动');
+    expect(formatAdapterName('browser')).toBe('浏览器');
     expect(formatAdapterName('mpv')).toBe('MPV');
     expect(formatAdapterName('potplayer')).toBe('PotPlayer');
+    expect(formatAdapterName('mpc')).toBe('MPC');
+    expect(formatAdapterName('vlc')).toBe('VLC');
+    expect(formatAdapterName('kodi')).toBe('Kodi');
+    expect(formatAdapterName('process')).toBe('指定进程');
     expect(formatAdapterName('keysim')).toBe('全局模拟');
+
+    expect(formatProcessCategory('player')).toBe('播放器');
+    expect(formatProcessCategory('browser')).toBe('浏览器');
+    expect(formatProcessCategory('app')).toBe('窗口');
+
+    expect(
+      formatProcessShortName({
+        pid: 1024,
+        hwnd: 99,
+        exeName: 'chrome.exe',
+        exePath: 'C:\\chrome.exe',
+        title: 'Bilibili',
+        category: 'browser',
+        profile: 'chromium',
+        recommended: true,
+        hasAudioSession: true,
+      }),
+    ).toBe('chrome.exe');
+    expect(formatProcessShortName(null)).toBe('指定进程');
+
+    expect(formatThemeModeLabel('system')).toBe('跟随系统');
+    expect(formatThemeModeLabel('light')).toBe('亮色');
+    expect(formatThemeModeLabel('dark')).toBe('暗色');
+
     expect(cleanMediaTitle('')).toBe('等待播放媒体…');
     expect(cleanMediaTitle('  芙莉莲 - 01.mkv  ')).toBe('芙莉莲 - 01.mkv');
     expect(clamp(150, 0, 100)).toBe(100);

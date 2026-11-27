@@ -1120,3 +1120,1298 @@ async def test_adapter_manager_auto_priority_and_routing(tmp_path: Path) -> None
 
     await mgr.close()
     assert all(a.closed for a in (mpv, pot, vlc, keysim))
+
+
+# ---------------------------------------------------------------------------
+# 9. v2 Helpers & Mocks (Process Discovery, Per-Process WASAPI, MPC Win32)
+# ---------------------------------------------------------------------------
+
+import asyncio
+import base64
+import io
+
+from lanzapper.adapters import (
+    AUTO_PRIORITY,
+    BrowserController,
+    KodiController,
+    MpcHcController,
+    MpcWin32Bridge,
+    PLAYER_PROFILES,
+    ProcessAudioBackend,
+    ProcessAudioController,
+    ProcessController,
+    ProcessWindowInfo,
+    VALID_MODES,
+    Win32ProcessBackend,
+    classify_process,
+    find_window_for_pid,
+    focus_window,
+    get_window_title,
+    is_noise_window,
+    list_process_windows,
+    parse_mpc_variables,
+    read_vlc_rc_config,
+)
+from lanzapper.adapters.mpc import (
+    MPC_CMD_AUDIO_CYCLE,
+    MPC_CMD_FULLSCREEN,
+    MPC_CMD_JUMP_BACKWARD,
+    MPC_CMD_JUMP_FORWARD,
+    MPC_CMD_MUTE,
+    MPC_CMD_NEXT,
+    MPC_CMD_PAUSE,
+    MPC_CMD_PLAY,
+    MPC_CMD_PLAY_PAUSE,
+    MPC_CMD_PREV,
+    MPC_CMD_SCREENSHOT,
+    MPC_CMD_SPEED_DEC,
+    MPC_CMD_SPEED_INC,
+    MPC_CMD_SPEED_RESET,
+    MPC_CMD_SUBTITLE_CYCLE,
+    MPC_CMD_SUBTITLE_DELAY_MINUS,
+    MPC_CMD_SUBTITLE_DELAY_PLUS,
+    MPC_CMD_VOLUME_DOWN,
+    MPC_CMD_VOLUME_UP,
+    MPC_WINDOW_CLASS,
+)
+from lanzapper.adapters.win32_audio import (
+    IID_IAUDIO_SESSION_CONTROL2,
+    IID_IAUDIO_SESSION_MANAGER2,
+    IID_ISIMPLE_AUDIO_VOLUME,
+)
+
+
+class FakeProcessBackend(Win32ProcessBackend):
+    """Desktop-safe in-memory Win32 window & process backend."""
+
+    def __init__(
+        self,
+        windows: list[tuple[int, int, str, str]] | None = None,
+        processes: dict[int, tuple[str, str]] | None = None,
+        running_processes: list[tuple[int, str, str]] | None = None,
+    ) -> None:
+        self.windows: list[tuple[int, int, str, str]] = list(windows or [])
+        self.processes: dict[int, tuple[str, str]] = dict(processes or {})
+        self.running_processes: list[tuple[int, str, str]] = list(running_processes or [])
+        self.focused_hwnds: list[int] = []
+
+    def enum_visible_windows(self) -> list[tuple[int, int, str, str]]:
+        return list(self.windows)
+
+    def get_process_info(self, pid: int) -> tuple[str, str]:
+        return self.processes.get(int(pid), ("", ""))
+
+    def get_window_text(self, hwnd: int) -> str:
+        for h, _pid, title, _cls in self.windows:
+            if h == hwnd:
+                return title
+        return ""
+
+    def is_window(self, hwnd: int) -> bool:
+        return any(h == hwnd for h, _pid, _t, _c in self.windows)
+
+    def focus_window(self, hwnd: int) -> bool:
+        if not self.is_window(hwnd):
+            return False
+        self.focused_hwnds.append(hwnd)
+        return True
+
+    def list_running_processes(self) -> list[tuple[int, str, str]]:
+        return list(self.running_processes)
+
+
+class FakeProcessAudioBackend(ProcessAudioBackend):
+    """In-memory per-process WASAPI session backend supporting multi-process exe fallback."""
+
+    def __init__(
+        self,
+        sessions: dict[int, dict[str, Any]] | None = None,
+        *,
+        fail: bool = False,
+    ) -> None:
+        # sessions: {pid: {"exe": "chrome.exe", "volume": 75, "muted": False}}
+        self.sessions: dict[int, dict[str, Any]] = dict(sessions or {})
+        self.fail = fail
+
+    def _find_matching(self, pid: int, exe_name: str = "") -> list[dict[str, Any]]:
+        if self.fail:
+            raise OSError("WASAPI session failure")
+        if pid in self.sessions:
+            return [self.sessions[pid]]
+        target_exe = os.path.basename((exe_name or "").strip()).lower()
+        if not target_exe:
+            return []
+        return [
+            s
+            for s in self.sessions.values()
+            if os.path.basename(str(s.get("exe", ""))).lower() == target_exe
+        ]
+
+    def list_audio_session_pids(self) -> set[int]:
+        if self.fail:
+            raise OSError("WASAPI session failure")
+        return set(self.sessions.keys())
+
+    def get_process_volume(self, pid: int, exe_name: str = "") -> int | None:
+        matches = self._find_matching(pid, exe_name)
+        return int(matches[0]["volume"]) if matches else None
+
+    def set_process_volume(self, pid: int, level: int, exe_name: str = "") -> bool:
+        matches = self._find_matching(pid, exe_name)
+        if not matches:
+            return False
+        for s in matches:
+            s["volume"] = max(0, min(100, int(level)))
+        return True
+
+    def get_process_mute(self, pid: int, exe_name: str = "") -> bool | None:
+        matches = self._find_matching(pid, exe_name)
+        return bool(matches[0]["muted"]) if matches else None
+
+    def set_process_mute(self, pid: int, muted: bool, exe_name: str = "") -> bool:
+        matches = self._find_matching(pid, exe_name)
+        if not matches:
+            return False
+        for s in matches:
+            s["muted"] = bool(muted)
+        return True
+
+
+class FakeMpcWin32Bridge(MpcWin32Bridge):
+    def __init__(self, *, running: bool = True) -> None:
+        self.running = running
+        self.hwnd = 0x55AA
+        self.title = "Frieren EP01.mkv - MPC-HC x64"
+        self.fullscreen = False
+        self.commands: list[int] = []
+
+    def find_window(self, class_name: str = MPC_WINDOW_CLASS) -> int:
+        return self.hwnd if self.running and class_name == MPC_WINDOW_CLASS else 0
+
+    def get_window_text(self, hwnd: int) -> str:
+        assert hwnd == self.hwnd
+        return self.title
+
+    def send_command(self, hwnd: int, cmd_id: int) -> int:
+        assert hwnd == self.hwnd
+        self.commands.append(cmd_id)
+        if cmd_id == MPC_CMD_FULLSCREEN:
+            self.fullscreen = not self.fullscreen
+        return 0
+
+    def is_fullscreen(self, hwnd: int) -> bool:
+        return self.fullscreen
+
+
+# ---------------------------------------------------------------------------
+# 10. Win32 Process Discovery & Filtering Tests
+# ---------------------------------------------------------------------------
+
+
+def test_win32_process_classification_filtering_and_sorting() -> None:
+    # Verify known player & browser classification
+    assert classify_process("mpv.exe") == ("player", "mpv", True)
+    assert classify_process("PotPlayerMini64.exe") == ("player", "potplayer", True)
+    assert classify_process("vlc.exe") == ("player", "vlc", True)
+    assert classify_process("mpc-hc64.exe") == ("player", "mpc", True)
+    assert classify_process("mpc-be64.exe") == ("player", "mpc", True)
+    assert classify_process("kodi.exe") == ("player", "kodi", True)
+    assert classify_process("dandanplay.exe") == ("player", "dandanplay", True)
+    assert classify_process("StellarPlayer.exe") == ("player", "stellar", True)
+    assert classify_process("KMPlayer64.exe") == ("player", "kmplayer", True)
+    assert classify_process("QQPlayer.exe") == ("player", "qqplayer", True)
+    assert classify_process("bilibili.exe") == ("player", "bilibili", True)
+    assert classify_process("QyClient.exe") == ("player", "iqiyi", True)
+    assert classify_process("QQLive.exe") == ("player", "qqlive", True)
+    assert classify_process("Youku.exe") == ("player", "youku", True)
+    assert classify_process("JellyfinMediaPlayer.exe") == ("player", "jellyfin", True)
+    assert classify_process("Plex.exe") == ("player", "plex", True)
+    assert classify_process("Microsoft.Media.Player.exe") == ("player", "wmplayer", True)
+    assert classify_process("chrome.exe") == ("browser", "chromium", True)
+    assert classify_process("msedge.exe") == ("browser", "chromium", True)
+    assert classify_process("firefox.exe") == ("browser", "firefox", True)
+    assert classify_process("zen.exe") == ("browser", "firefox", True)
+    assert classify_process("notepad.exe") == ("app", "generic", False)
+    assert classify_process("unknown.exe", "MediaPlayerClassicW") == ("player", "mpc", True)
+
+    # Verify noise filtering
+    assert is_noise_window(pid=100, title="", exe_name="app.exe", own_pid=999) is True
+    assert is_noise_window(pid=999, title="LANzapper", exe_name="python.exe", own_pid=999) is True
+    assert is_noise_window(pid=101, title="Program Manager", exe_name="explorer.exe", class_name="Progman", own_pid=999) is True
+    assert is_noise_window(pid=102, title="Windows Input Experience", exe_name="TextInputHost.exe", own_pid=999) is True
+    assert is_noise_window(pid=103, title="Taskbar", exe_name="explorer.exe", class_name="Shell_TrayWnd", own_pid=999) is True
+    assert is_noise_window(pid=104, title="Videos", exe_name="explorer.exe", class_name="CabinetWClass", own_pid=999) is False
+
+    backend = FakeProcessBackend(
+        windows=[
+            (0x1, 10, "Program Manager", "Progman"),
+            (0x2, 11, "Windows Input Experience", "Windows.UI.Core.CoreWindow"),
+            (0x3, 999, "LANzapper Self", "TkTopLevel"),
+            (0x4, 20, "Notes.txt - Notepad", "Notepad"),
+            (0x5, 30, "Spotify Music", "Chrome_WidgetWin_1"),
+            (0x6, 40, "Bilibili - Google Chrome", "Chrome_WidgetWin_1"),
+            (0x7, 50, "Frieren EP01 - 弹弹play", "HwndWrapper"),
+            (0x8, 60, "   ", "EmptyTitle"),
+        ],
+        processes={
+            10: ("explorer.exe", r"C:\Windows\explorer.exe"),
+            11: ("TextInputHost.exe", r"C:\Windows\TextInputHost.exe"),
+            999: ("python.exe", r"C:\Python\python.exe"),
+            20: ("notepad.exe", r"C:\Windows\notepad.exe"),
+            30: ("spotify.exe", r"C:\Apps\spotify.exe"),
+            40: ("chrome.exe", r"C:\Program Files\Google\Chrome\chrome.exe"),
+            41: ("chrome.exe", r"C:\Program Files\Google\Chrome\chrome.exe"),  # audio child PID
+            50: ("dandanplay.exe", r"C:\Apps\dandanplay\dandanplay.exe"),
+            60: ("foo.exe", ""),
+        },
+    )
+    # Audio is active on Spotify (30) and Chrome child subprocess (41 -> matches chrome.exe!)
+    audio_ctrl = ProcessAudioController(
+        backend=FakeProcessAudioBackend(
+            {
+                30: {"exe": "spotify.exe", "volume": 80, "muted": False},
+                41: {"exe": "chrome.exe", "volume": 90, "muted": False},
+            }
+        ),
+        system_audio=SystemAudioController(backend=FakeAudioBackend()),
+    )
+
+    wins = list_process_windows(backend=backend, audio_ctrl=audio_ctrl, own_pid=999)
+    assert [w.exe_name for w in wins] == [
+        "dandanplay.exe",
+        "chrome.exe",
+        "spotify.exe",
+        "notepad.exe",
+    ]
+    assert wins[0].category == "player" and wins[0].profile == "dandanplay" and wins[0].recommended is True
+    assert wins[1].category == "browser" and wins[1].has_audio_session is True
+    assert wins[2].category == "app" and wins[2].has_audio_session is True
+    assert wins[3].category == "app" and wins[3].has_audio_session is False
+
+    # Verify serialization contract
+    d = wins[0].to_dict()
+    assert set(d.keys()) == {
+        "pid",
+        "hwnd",
+        "exeName",
+        "exePath",
+        "title",
+        "category",
+        "profile",
+        "recommended",
+        "hasAudioSession",
+    }
+
+    assert focus_window(0x7, backend=backend) is True
+    assert backend.focused_hwnds == [0x7]
+    assert get_window_title(0x7, backend=backend) == "Frieren EP01 - 弹弹play"
+    assert find_window_for_pid(50, backend=backend, own_pid=999) is not None
+
+
+# ---------------------------------------------------------------------------
+# 11. Per-Process WASAPI Audio Controller Tests
+# ---------------------------------------------------------------------------
+
+
+def test_process_audio_controller_pid_exe_and_system_fallback() -> None:
+    # Verify WASAPI IID GUID parsing
+    assert GUID.from_string(IID_IAUDIO_SESSION_MANAGER2).Data1 == 0x77AA99A0
+    assert GUID.from_string(IID_IAUDIO_SESSION_CONTROL2).Data1 == 0xBFB7FF88
+    assert GUID.from_string(IID_ISIMPLE_AUDIO_VOLUME).Data1 == 0x87CE5498
+
+    sys_backend = FakeAudioBackend(volume=45, muted=False)
+    sys_audio = SystemAudioController(backend=sys_backend)
+    proc_backend = FakeProcessAudioBackend(
+        {
+            1000: {"exe": "vlc.exe", "volume": 70, "muted": False},
+            2001: {"exe": "chrome.exe", "volume": 85, "muted": False},
+        }
+    )
+    pa = ProcessAudioController(backend=proc_backend, system_audio=sys_audio)
+
+    assert pa.list_audio_session_pids() == {1000, 2001}
+
+    # Exact PID control does not affect system master volume
+    assert pa.get_volume(1000, "vlc.exe") == 70
+    assert pa.set_volume(1000, 55, "vlc.exe") == 55
+    assert pa.adjust_volume(1000, 10, "vlc.exe") == 65
+    assert pa.toggle_mute(1000, "vlc.exe") is True
+    assert pa.get_mute(1000, "vlc.exe") is True
+    assert sys_backend.volume == 45
+    assert sys_backend.muted is False
+
+    # Multi-process exe_name fallback (Chrome UI PID 2000 -> audio subprocess PID 2001)
+    assert pa.get_volume(2000, "chrome.exe") == 85
+    assert pa.set_volume(2000, 60, "chrome.exe") == 60
+    assert proc_backend.sessions[2001]["volume"] == 60
+
+    # No session found -> falls back gracefully to SystemAudioController
+    assert pa.get_volume(9999, "notepad.exe") == 45
+    assert pa.set_volume(9999, 80, "notepad.exe") == 80
+    assert sys_backend.volume == 80
+
+    # Backend failure -> falls back cleanly without crashing
+    proc_backend.fail = True
+    assert pa.list_audio_session_pids() == set()
+    assert pa.get_volume(1000, "vlc.exe") == 80
+
+
+# ---------------------------------------------------------------------------
+# 12. BrowserController Tests (Extension Bridge & Window Fallback)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_browser_controller_extension_bridge_and_fallback(tmp_path: Path) -> None:
+    spy = RecordingSendInput()
+    inp = Win32Input(send_input_fn=spy)
+    proc_backend = FakeProcessBackend(
+        windows=[(0xB1, 500, "葬送的芙莉莲 第01集 - Google Chrome", "Chrome_WidgetWin_1")],
+        processes={
+            500: ("chrome.exe", r"C:\Chrome\chrome.exe"),
+            501: ("chrome.exe", r"C:\Chrome\chrome.exe"),
+        },
+    )
+    proc_audio_backend = FakeProcessAudioBackend(
+        {501: {"exe": "chrome.exe", "volume": 75, "muted": False}}
+    )
+    proc_audio = ProcessAudioController(
+        backend=proc_audio_backend,
+        system_audio=SystemAudioController(backend=FakeAudioBackend(volume=50)),
+    )
+
+    ctrl = BrowserController(
+        input_ctrl=inp,
+        process_audio=proc_audio,
+        process_backend=proc_backend,
+        command_timeout=0.3,
+        grab_fn=make_test_image,
+    )
+
+    # 1) Without extension: is_available() is False (won't hijack auto mode!)
+    assert ctrl.is_extension_connected() is False
+    assert ctrl.is_available() is False
+    assert ctrl.capabilities.bidirectional is False
+
+    # Explicit fallback mode reads running browser window + per-process volume
+    fb_state = await ctrl.get_state()
+    assert fb_state.connected is True
+    assert fb_state.title == "葬送的芙莉莲 第01集 - Google Chrome"
+    assert fb_state.volume == 75
+    assert fb_state.capabilities.bidirectional is False
+
+    # Fallback commands focus browser window and send browser hotkeys / WASAPI volume
+    await ctrl.play_pause()
+    await ctrl.seek("relative", 10)
+    await ctrl.toggle_fullscreen()
+    await ctrl.cycle_subtitle()
+    await ctrl.set_speed(1.25)
+    await ctrl.next_episode()
+    await ctrl.prev_episode()
+    await ctrl.set_volume("relative", -15)
+    await ctrl.toggle_mute()
+    assert 0xB1 in proc_backend.focused_hwnds
+    assert proc_audio_backend.sessions[501]["volume"] == 60
+    assert proc_audio_backend.sessions[501]["muted"] is True
+    with pytest.raises(UnsupportedActionError):
+        await ctrl.seek("absolute", 120)
+
+    # 2) Attach live browser extension -> bidirectional mode activates!
+    sent_messages: list[dict[str, Any]] = []
+    png_buf = io.BytesIO()
+    make_test_image().save(png_buf, format="PNG")
+    data_url = "data:image/png;base64," + base64.b64encode(png_buf.getvalue()).decode("ascii")
+
+    async def fake_send(msg: dict[str, Any]) -> None:
+        sent_messages.append(msg)
+        req_id = msg["requestId"]
+        action = msg["action"]
+        if action == "screenshot":
+            ctrl.handle_extension_result(req_id, True, {"dataUrl": data_url}, None)
+        elif action == "fail_test":
+            ctrl.handle_extension_result(req_id, False, {}, "boom")
+        else:
+            ctrl.handle_extension_result(req_id, True, {"ok": True}, None)
+
+    ctrl.attach_extension(fake_send)
+    assert ctrl.is_extension_connected() is True
+    assert ctrl.is_available() is True
+    assert ctrl.capabilities.bidirectional is True
+
+    ctrl.handle_extension_state(
+        {
+            "connected": True,
+            "tabId": 7,
+            "site": "bilibili",
+            "title": "葬送的芙莉莲 第01集",
+            "paused": False,
+            "position": 125.4,
+            "duration": 1440.0,
+            "volume": 80,
+            "muted": False,
+            "fullscreen": False,
+            "speed": 1.25,
+            "subtitles": [{"id": 1, "title": "中文", "lang": "zh", "selected": True}],
+            "audioTracks": [],
+        }
+    )
+    ext_state = await ctrl.get_state()
+    assert ext_state.connected is True
+    assert ext_state.title == "葬送的芙莉莲 第01集"
+    assert ext_state.position == pytest.approx(125.4)
+    assert ext_state.duration == pytest.approx(1440.0)
+    assert ext_state.volume == 80
+    assert ext_state.speed == pytest.approx(1.25)
+    assert len(ext_state.subtitles) == 1 and ext_state.subtitles[0].title == "中文"
+
+    await ctrl.play()
+    await ctrl.pause()
+    await ctrl.seek("absolute", 300.0)
+    await ctrl.set_volume("absolute", 90)
+    await ctrl.set_speed(1.5)
+    await ctrl.set_subtitle(1)
+    shot = await ctrl.screenshot(str(tmp_path))
+    assert os.path.isfile(shot["path"])
+    assert any(
+        m["type"] == "extension_command"
+        and m["action"] == "seek"
+        and m["payload"] == {"mode": "absolute", "value": 300.0}
+        for m in sent_messages
+    )
+
+    # Timeout handling when extension does not reply
+    async def silent_send(_msg: dict[str, Any]) -> None:
+        return None
+
+    ctrl.attach_extension(silent_send)
+    with pytest.raises(AdapterError, match="timed out"):
+        await ctrl.play_pause()
+
+    ctrl.detach_extension()
+    assert ctrl.is_extension_connected() is False
+    assert ctrl.is_available() is False
+
+
+# ---------------------------------------------------------------------------
+# 13. MpcHcController Tests (HTTP Web Interface + Win32 Fallback)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_mpc_hc_controller_http_and_win32_fallback(tmp_path: Path) -> None:
+    sample_html = """
+    <html><body>
+      <p id="file">葬送的芙莉莲 &amp; 01.mkv</p>
+      <p id="filepath">D:\\Anime\\frieren_01.mkv</p>
+      <p id="state">2</p>
+      <p id="position">125000</p>
+      <p id="duration">1440000</p>
+      <p id="volumelevel">68</p>
+      <p id="muted">0</p>
+      <p id="playbackrate">1.25</p>
+    </body></html>
+    """
+    parsed = parse_mpc_variables(sample_html)
+    assert parsed["file"] == "葬送的芙莉莲 & 01.mkv"
+    assert parsed["state"] == "2"
+
+    recorded_cmds: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/variables.html":
+            return httpx.Response(200, text=sample_html)
+        if request.url.path == "/command.html":
+            recorded_cmds.append(dict(request.url.params))
+            return httpx.Response(200, text="OK")
+        if request.url.path == "/snapshot.jpg":
+            return httpx.Response(404)
+        return httpx.Response(404)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    bridge = FakeMpcWin32Bridge(running=True)
+    ctrl = MpcHcController(
+        base_url="http://127.0.0.1:13579",
+        client=client,
+        sync_probe_fn=lambda: True,
+        bridge=bridge,
+        grab_fn=make_test_image,
+        startfile_fn=lambda _p: None,
+    )
+
+    assert ctrl.is_available() is True
+    state = await ctrl.get_state()
+    assert state.connected is True
+    assert state.capabilities.bidirectional is True
+    assert state.title == "葬送的芙莉莲 & 01.mkv"
+    assert state.paused is False
+    assert state.position == pytest.approx(125.0)
+    assert state.duration == pytest.approx(1440.0)
+    assert state.volume == 68
+    assert state.speed == pytest.approx(1.25)
+
+    await ctrl.play()
+    await ctrl.pause()
+    await ctrl.play_pause()
+    await ctrl.seek("absolute", 3661)
+    await ctrl.seek("relative", 85)
+    await ctrl.set_volume("absolute", 80)
+    await ctrl.set_volume("relative", 10)
+    await ctrl.toggle_mute()
+    await ctrl.toggle_fullscreen()
+    await ctrl.set_speed(1.5)
+    await ctrl.next_episode()
+    await ctrl.prev_episode()
+    await ctrl.cycle_subtitle()
+    await ctrl.adjust_subtitle_delay(0.1)
+    await ctrl.cycle_audio()
+    shot = await ctrl.screenshot(str(tmp_path))
+    assert os.path.isfile(shot["path"])
+
+    assert {"wm_command": str(MPC_CMD_PLAY)} in recorded_cmds
+    assert {"wm_command": str(MPC_CMD_PAUSE)} in recorded_cmds
+    assert {"wm_command": str(MPC_CMD_PLAY_PAUSE)} in recorded_cmds
+    assert {"wm_command": "-1", "position": "01:01:01"} in recorded_cmds
+    assert {"wm_command": "-1", "position": "00:03:30"} in recorded_cmds
+    assert {"wm_command": "-2", "volume": "80"} in recorded_cmds
+    assert {"wm_command": "-2", "volume": "78"} in recorded_cmds
+    assert {"wm_command": str(MPC_CMD_MUTE)} in recorded_cmds
+    assert {"wm_command": str(MPC_CMD_FULLSCREEN)} in recorded_cmds
+    assert {"wm_command": str(MPC_CMD_SPEED_RESET)} in recorded_cmds
+    assert {"wm_command": str(MPC_CMD_SPEED_INC)} in recorded_cmds
+    assert {"wm_command": str(MPC_CMD_NEXT)} in recorded_cmds
+    assert {"wm_command": str(MPC_CMD_PREV)} in recorded_cmds
+    assert {"wm_command": str(MPC_CMD_SUBTITLE_CYCLE)} in recorded_cmds
+    assert {"wm_command": str(MPC_CMD_SUBTITLE_DELAY_PLUS)} in recorded_cmds
+    assert {"wm_command": str(MPC_CMD_AUDIO_CYCLE)} in recorded_cmds
+    assert {"wm_command": str(MPC_CMD_SCREENSHOT)} in recorded_cmds
+
+    await client.aclose()
+
+    # Win32 fallback mode (no Web Interface)
+    win32_bridge = FakeMpcWin32Bridge(running=True)
+    w_ctrl = MpcHcController(
+        sync_probe_fn=lambda: False,
+        bridge=win32_bridge,
+        grab_fn=make_test_image,
+    )
+    assert w_ctrl.is_available() is True
+    w_state = await w_ctrl.get_state()
+    assert w_state.connected is True
+    assert w_state.title == "Frieren EP01.mkv"
+    assert w_state.capabilities.bidirectional is False
+
+    await w_ctrl.play_pause()
+    await w_ctrl.seek("relative", 10)
+    await w_ctrl.seek("relative", -5)
+    await w_ctrl.set_volume("relative", 10)
+    await w_ctrl.set_volume("relative", -5)
+    await w_ctrl.adjust_subtitle_delay(-0.1)
+    assert MPC_CMD_PLAY_PAUSE in win32_bridge.commands
+    assert MPC_CMD_JUMP_FORWARD in win32_bridge.commands
+    assert MPC_CMD_JUMP_BACKWARD in win32_bridge.commands
+    assert MPC_CMD_VOLUME_UP in win32_bridge.commands
+    assert MPC_CMD_VOLUME_DOWN in win32_bridge.commands
+    assert MPC_CMD_SUBTITLE_DELAY_MINUS in win32_bridge.commands
+    with pytest.raises(UnsupportedActionError):
+        await w_ctrl.seek("absolute", 60)
+
+
+# ---------------------------------------------------------------------------
+# 14. KodiController Tests (JSON-RPC)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_kodi_controller_jsonrpc(tmp_path: Path) -> None:
+    rpc_calls: list[tuple[str, dict[str, Any]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/jsonrpc"
+        body = json.loads(request.content.decode("utf-8"))
+        method = body["method"]
+        params = body.get("params") or {}
+        rpc_calls.append((method, params))
+        req_id = body["id"]
+
+        if method == "JSONRPC.Ping":
+            result: Any = "pong"
+        elif method == "Player.GetActivePlayers":
+            result = [{"playerid": 1, "type": "video"}]
+        elif method == "Application.GetProperties":
+            result = {"volume": 72, "muted": False}
+        elif method == "Player.GetProperties":
+            result = {
+                "time": {"hours": 0, "minutes": 5, "seconds": 30, "milliseconds": 500},
+                "totaltime": {"hours": 0, "minutes": 24, "seconds": 0, "milliseconds": 0},
+                "speed": 1,
+                "subtitleenabled": True,
+                "currentsubtitle": {"index": 0},
+                "subtitles": [
+                    {"index": 0, "name": "简体中文", "language": "chi"},
+                    {"index": 1, "name": "English", "language": "eng"},
+                ],
+                "currentaudiostream": {"index": 1},
+                "audiostreams": [
+                    {"index": 0, "name": "Japanese", "language": "jpn", "codec": "flac"},
+                    {"index": 1, "name": "Chinese", "language": "chi", "codec": "aac"},
+                ],
+            }
+        elif method == "Player.GetItem":
+            result = {"item": {"title": "Frieren EP02", "file": r"D:\Anime\ep02.mkv"}}
+        else:
+            result = "OK"
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": req_id, "result": result})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    ctrl = KodiController(
+        base_url="http://127.0.0.1:8080/jsonrpc",
+        client=client,
+        sync_probe_fn=lambda: True,
+        grab_fn=make_test_image,
+    )
+
+    assert ctrl.is_available() is True
+    state = await ctrl.get_state()
+    assert state.connected is True
+    assert state.adapter == "kodi"
+    assert state.title == "Frieren EP02"
+    assert state.paused is False
+    assert state.position == pytest.approx(330.5)
+    assert state.duration == pytest.approx(1440.0)
+    assert state.volume == 72
+    assert [(t.id, t.title, t.selected) for t in state.subtitles] == [
+        (1, "简体中文", True),
+        (2, "English", False),
+    ]
+    assert [(t.id, t.selected) for t in state.audio_tracks] == [(1, False), (2, True)]
+
+    await ctrl.play()
+    await ctrl.pause()
+    await ctrl.play_pause()
+    await ctrl.seek("relative", 85)
+    await ctrl.seek("absolute", 3661.25)
+    await ctrl.set_volume("absolute", 60)
+    await ctrl.set_volume("relative", 8)
+    await ctrl.toggle_mute()
+    await ctrl.toggle_fullscreen()
+    await ctrl.set_speed(2.0)
+    await ctrl.next_episode()
+    await ctrl.prev_episode()
+    await ctrl.cycle_subtitle()
+    await ctrl.set_subtitle(2)
+    await ctrl.set_subtitle(0)
+    await ctrl.cycle_audio()
+    await ctrl.set_audio(1)
+    shot = await ctrl.screenshot(str(tmp_path))
+    assert os.path.isfile(shot["path"])
+    opened = await ctrl.open_file(r"D:\Anime\ep03.mkv")
+    assert opened["title"] == "ep03.mkv"
+
+    assert ("Player.PlayPause", {"playerid": 1, "play": True}) in rpc_calls
+    assert ("Player.PlayPause", {"playerid": 1, "play": False}) in rpc_calls
+    assert ("Player.PlayPause", {"playerid": 1, "play": "toggle"}) in rpc_calls
+    assert ("Player.Seek", {"playerid": 1, "value": {"seconds": 85}}) in rpc_calls
+    assert (
+        "Player.Seek",
+        {
+            "playerid": 1,
+            "value": {"time": {"hours": 1, "minutes": 1, "seconds": 1, "milliseconds": 250}},
+        },
+    ) in rpc_calls
+    assert ("Application.SetVolume", {"volume": 60}) in rpc_calls
+    assert ("Application.SetVolume", {"volume": 80}) in rpc_calls
+    assert ("Application.SetMute", {"mute": "toggle"}) in rpc_calls
+    assert ("Input.ExecuteAction", {"action": "togglefullscreen"}) in rpc_calls
+    assert ("Player.SetSpeed", {"playerid": 1, "speed": 2}) in rpc_calls
+    assert ("Player.GoTo", {"playerid": 1, "to": "next"}) in rpc_calls
+    assert ("Player.GoTo", {"playerid": 1, "to": "previous"}) in rpc_calls
+    assert ("Player.SetSubtitle", {"playerid": 1, "subtitle": "next", "enable": True}) in rpc_calls
+    assert ("Player.SetSubtitle", {"playerid": 1, "subtitle": 1, "enable": True}) in rpc_calls
+    assert ("Player.SetSubtitle", {"playerid": 1, "subtitle": "off", "enable": False}) in rpc_calls
+    assert ("Player.SetAudioStream", {"playerid": 1, "stream": "next"}) in rpc_calls
+    assert ("Player.SetAudioStream", {"playerid": 1, "stream": 0}) in rpc_calls
+    assert ("Player.Open", {"item": {"file": r"D:\Anime\ep03.mkv"}}) in rpc_calls
+
+    await client.aclose()
+
+
+# ---------------------------------------------------------------------------
+# 15. ProcessController Tests (Profiles, Focus, Per-Process Volume, Re-resolve)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_process_controller_profiles_focus_and_volume(tmp_path: Path) -> None:
+    # Every non-empty key in all 18 built-in profiles must resolve cleanly via Win32Input
+    expected_profiles = {
+        "chromium",
+        "firefox",
+        "dandanplay",
+        "potplayer",
+        "mpv",
+        "vlc",
+        "mpc",
+        "kmplayer",
+        "stellar",
+        "qqplayer",
+        "bilibili",
+        "iqiyi",
+        "qqlive",
+        "youku",
+        "jellyfin",
+        "plex",
+        "wmplayer",
+        "generic",
+    }
+    assert expected_profiles.issubset(set(PLAYER_PROFILES.keys()))
+    profile_spy = RecordingSendInput()
+    profile_inp = Win32Input(send_input_fn=profile_spy)
+    for prof_name, mapping in PLAYER_PROFILES.items():
+        for action_key, hotkey in mapping.items():
+            if hotkey:
+                assert profile_inp.send_key(hotkey) > 0, f"{prof_name}.{action_key}={hotkey}"
+
+    spy = RecordingSendInput()
+    inp = Win32Input(send_input_fn=spy)
+    proc_backend = FakeProcessBackend(
+        windows=[(0xD1, 777, "Frieren EP01 - 弹弹play", "HwndWrapper")],
+        processes={777: ("dandanplay.exe", r"C:\Apps\dandanplay\dandanplay.exe")},
+    )
+    proc_audio_backend = FakeProcessAudioBackend(
+        {777: {"exe": "dandanplay.exe", "volume": 65, "muted": False}}
+    )
+    sys_backend = FakeAudioBackend(volume=40, muted=False)
+    proc_audio = ProcessAudioController(
+        backend=proc_audio_backend,
+        system_audio=SystemAudioController(backend=sys_backend),
+    )
+    launched_procs: list[list[str]] = []
+    startfiles: list[str] = []
+
+    ctrl = ProcessController(
+        input_ctrl=inp,
+        process_audio=proc_audio,
+        process_backend=proc_backend,
+        grab_fn=make_test_image,
+        popen_fn=launched_procs.append,
+        startfile_fn=startfiles.append,
+    )
+
+    assert ctrl.is_available() is False
+    assert (await ctrl.get_state()).connected is False
+
+    target = ProcessWindowInfo(
+        pid=777,
+        hwnd=0xD1,
+        exe_name="dandanplay.exe",
+        exe_path=r"C:\Apps\dandanplay\dandanplay.exe",
+        title="Frieren EP01 - 弹弹play",
+        category="player",
+        profile="dandanplay",
+        recommended=True,
+        has_audio_session=True,
+    )
+    ctrl.set_target(target)
+    assert ctrl.is_available() is True
+
+    state = await ctrl.get_state()
+    assert state.connected is True
+    assert state.title == "Frieren EP01 - 弹弹play"
+    assert state.volume == 65
+    assert state.muted is False
+
+    # Commands focus target window before sending dandanplay profile hotkeys
+    await ctrl.play_pause()
+    await ctrl.toggle_fullscreen()  # dandanplay uses Enter (0x0D)
+    await ctrl.next_episode()  # PageDown (0x22)
+    await ctrl.cycle_subtitle()  # S (0x53)
+    assert proc_backend.focused_hwnds[-1] == 0xD1
+    pressed_vks = [e.ki.wVk for e in spy.events if not (e.ki.dwFlags & KEYEVENTF_KEYUP)]
+    assert 0x20 in pressed_vks  # Space
+    assert 0x0D in pressed_vks  # Enter
+    assert 0x22 in pressed_vks  # PageDown
+    assert 0x53 in pressed_vks  # S
+
+    # Per-process WASAPI volume/mute operates independently of system volume
+    await ctrl.set_volume("absolute", 88)
+    await ctrl.toggle_mute()
+    assert proc_audio_backend.sessions[777]["volume"] == 88
+    assert proc_audio_backend.sessions[777]["muted"] is True
+    assert sys_backend.volume == 40
+
+    # Window recreated under same PID -> HWND automatically re-resolved!
+    proc_backend.windows = [(0xD2, 777, "Frieren EP02 - 弹弹play", "HwndWrapper")]
+    refreshed_state = await ctrl.get_state()
+    assert refreshed_state.connected is True
+    assert refreshed_state.title == "Frieren EP02 - 弹弹play"
+    assert ctrl.get_target() is not None and ctrl.get_target().hwnd == 0xD2  # type: ignore[union-attr]
+
+    # open_file launches desktop player executable directly
+    await ctrl.open_file(r"D:\Anime\EP03.mkv")
+    assert launched_procs == [[r"C:\Apps\dandanplay\dandanplay.exe", r"D:\Anime\EP03.mkv"]]
+
+    # Browser target falls back to startfile_fn for open_file
+    ctrl.set_target(
+        ProcessWindowInfo(
+            pid=888,
+            hwnd=0xE1,
+            exe_name="chrome.exe",
+            exe_path=r"C:\Chrome\chrome.exe",
+            title="YouTube - Google Chrome",
+            category="browser",
+            profile="chromium",
+            recommended=True,
+        )
+    )
+    await ctrl.open_file(r"D:\Anime\EP04.mkv")
+    assert startfiles == [r"D:\Anime\EP04.mkv"]
+
+
+# ---------------------------------------------------------------------------
+# 16. VLC vlcrc Auto-Config + Window Fallback & MPV Window Fallback Tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_vlc_vlcrc_parsing_window_fallback_and_http_priority(tmp_path: Path) -> None:
+    # 1) vlcrc parsing ignores commented lines and reads uncommented http-password & http-port
+    rc_file = tmp_path / "vlcrc"
+    rc_file.write_text(
+        "# http-password=commented_out\n"
+        "#http-port=9999\n"
+        "extraintf=http\n"
+        "http-password=my_vlc_pass\n"
+        "http-port=8091\n",
+        encoding="utf-8",
+    )
+    assert read_vlc_rc_config(rc_file) == ("my_vlc_pass", 8091)
+
+    rc_ctrl = VlcHttpController(vlcrc_path=rc_file, sync_probe_fn=lambda: False)
+    assert rc_ctrl.password == "my_vlc_pass"
+    assert rc_ctrl.base_url == "http://127.0.0.1:8091"
+
+    # 2) Zero-config running vlc.exe window fallback (HTTP disabled / unreachable)
+    spy = RecordingSendInput()
+    inp = Win32Input(send_input_fn=spy)
+    proc_backend = FakeProcessBackend(
+        windows=[(0x777, 3210, "葬送的芙莉莲 EP01.mkv - VLC 媒体播放器", "Qt5QWindowIcon")],
+        processes={3210: ("vlc.exe", r"C:\Program Files\VideoLAN\VLC\vlc.exe")},
+    )
+    proc_audio_backend = FakeProcessAudioBackend(
+        {3210: {"exe": "vlc.exe", "volume": 64, "muted": False}}
+    )
+    proc_audio = ProcessAudioController(
+        backend=proc_audio_backend,
+        system_audio=SystemAudioController(backend=FakeAudioBackend(volume=50)),
+    )
+    opened_cmd: list[list[str]] = []
+
+    http_enabled = [False]
+
+    def vlc_handler(_request: httpx.Request) -> httpx.Response:
+        if not http_enabled[0]:
+            return httpx.Response(401)
+        return httpx.Response(
+            200,
+            json={
+                "state": "playing",
+                "time": 42,
+                "length": 600,
+                "volume": 200,
+                "fullscreen": 0,
+                "rate": 1.0,
+                "information": {"category": {"meta": {"title": "HTTP Stream Title"}}},
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(vlc_handler))
+    ctrl = VlcHttpController(
+        client=client,
+        sync_probe_fn=lambda: http_enabled[0],
+        input_ctrl=inp,
+        process_audio=proc_audio,
+        process_backend=proc_backend,
+        grab_fn=make_test_image,
+        popen_fn=opened_cmd.append,
+    )
+
+    # Window fallback detects running VLC immediately even with HTTP off!
+    assert ctrl.is_available() is True
+    win_state = await ctrl.get_state()
+    assert win_state.connected is True
+    assert win_state.title == "葬送的芙莉莲 EP01.mkv"
+    assert win_state.volume == 64
+    assert win_state.capabilities.bidirectional is False
+
+    # Window fallback commands focus VLC and send native VLC hotkeys
+    await ctrl.play_pause()
+    await ctrl.seek("relative", 85)  # Ctrl+Right (60) + 2x Alt+Right (20) + 2x Shift+Right (6)
+    await ctrl.toggle_fullscreen()
+    await ctrl.next_episode()
+    await ctrl.prev_episode()
+    await ctrl.cycle_subtitle()
+    await ctrl.adjust_subtitle_delay(0.1)
+    await ctrl.cycle_audio()
+    await ctrl.set_volume("absolute", 82)
+    await ctrl.toggle_mute()
+    shot = await ctrl.screenshot(str(tmp_path))
+    assert os.path.isfile(shot["path"])
+    await ctrl.open_file(r"D:\Anime\EP02.mkv")
+
+    assert 0x777 in proc_backend.focused_hwnds
+    assert proc_audio_backend.sessions[3210]["volume"] == 82
+    assert proc_audio_backend.sessions[3210]["muted"] is True
+    assert opened_cmd == [[r"C:\Program Files\VideoLAN\VLC\vlc.exe", r"D:\Anime\EP02.mkv"]]
+    pressed_vks = [e.ki.wVk for e in spy.events if not (e.ki.dwFlags & KEYEVENTF_KEYUP)]
+    assert 0x20 in pressed_vks  # Space
+    assert 0x11 in pressed_vks  # Ctrl (60s seek)
+    assert 0x12 in pressed_vks  # Alt (10s seek)
+    assert 0x10 in pressed_vks  # Shift (3s seek + Shift+S)
+    assert 0x46 in pressed_vks  # F
+    assert 0x4E in pressed_vks  # N
+    assert 0x50 in pressed_vks  # P
+    assert 0x56 in pressed_vks  # V
+    assert 0x48 in pressed_vks  # H
+    assert 0x42 in pressed_vks  # B
+
+    with pytest.raises(UnsupportedActionError):
+        await ctrl.seek("absolute", 120)
+
+    # 3) HTTP-over-window priority: once HTTP responds 200, HTTP takes priority!
+    http_enabled[0] = True
+    assert ctrl.is_available() is True
+    http_state = await ctrl.get_state()
+    assert http_state.connected is True
+    assert http_state.capabilities.bidirectional is True
+    assert http_state.title == "HTTP Stream Title"
+    assert http_state.position == pytest.approx(42.0)
+
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_mpv_window_fallback_without_ipc() -> None:
+    spy = RecordingSendInput()
+    inp = Win32Input(send_input_fn=spy)
+    proc_backend = FakeProcessBackend(
+        windows=[(0x999, 4321, "Frieren EP01.mkv - mpv", "mpv")],
+        processes={4321: ("mpv.exe", r"C:\Apps\mpv\mpv.exe")},
+    )
+    proc_audio = ProcessAudioController(
+        backend=FakeProcessAudioBackend(
+            {4321: {"exe": "mpv.exe", "volume": 73, "muted": False}}
+        ),
+        system_audio=SystemAudioController(backend=FakeAudioBackend()),
+    )
+    ctrl = MpvIpcController(
+        transport=MockMpvTransport(available=False),
+        input_ctrl=inp,
+        process_audio=proc_audio,
+        process_backend=proc_backend,
+    )
+    assert ctrl.is_available() is True
+    state = await ctrl.get_state()
+    assert state.connected is True
+    assert state.title == "Frieren EP01.mkv"
+    assert state.volume == 73
+    assert state.capabilities.bidirectional is False
+
+    await ctrl.play_pause()
+    assert 0x999 in proc_backend.focused_hwnds
+    assert any(e.ki.wVk == 0x20 for e in spy.events)
+
+
+# ---------------------------------------------------------------------------
+# 17. Updated AdapterManager v2 Tests (9 Modes, Process Picker, Browser Bridge)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_adapter_manager_v2_priority_process_picker_and_browser_state(
+    tmp_path: Path,
+) -> None:
+    assert VALID_MODES == (
+        "auto",
+        "browser",
+        "mpv",
+        "potplayer",
+        "vlc",
+        "mpc",
+        "kodi",
+        "process",
+        "keysim",
+    )
+    assert AUTO_PRIORITY == (
+        "browser",
+        "mpv",
+        "potplayer",
+        "mpc",
+        "vlc",
+        "kodi",
+        "keysim",
+    )
+
+    spy = RecordingSendInput()
+    inp = Win32Input(send_input_fn=spy)
+    proc_backend = FakeProcessBackend(
+        windows=[
+            (0xA1, 6001, "Frieren EP01 - 弹弹play", "HwndWrapper"),
+            (0xA2, 6002, "YouTube - Microsoft Edge", "Chrome_WidgetWin_1"),
+        ],
+        processes={
+            6001: ("dandanplay.exe", r"C:\Apps\dandanplay\dandanplay.exe"),
+            6002: ("msedge.exe", r"C:\Edge\msedge.exe"),
+        },
+    )
+    proc_audio = ProcessAudioController(
+        backend=FakeProcessAudioBackend(
+            {6001: {"exe": "dandanplay.exe", "volume": 77, "muted": False}}
+        ),
+        system_audio=SystemAudioController(backend=FakeAudioBackend(volume=50)),
+    )
+
+    browser = BrowserController(
+        input_ctrl=inp,
+        process_audio=proc_audio,
+        process_backend=proc_backend,
+    )
+    mpv = StubAdapter("mpv", available=False)
+    pot = StubAdapter("potplayer", available=False)
+    mpc = StubAdapter("mpc", available=False)
+    vlc = StubAdapter("vlc", available=False)
+    kodi = StubAdapter("kodi", available=False)
+    process_adapter = ProcessController(
+        input_ctrl=inp,
+        process_audio=proc_audio,
+        process_backend=proc_backend,
+    )
+    keysim = StubAdapter("keysim", available=True, bidirectional=False)
+
+    mgr = AdapterManager(
+        config={"adapter_mode": "auto"},
+        screenshot_dir=str(tmp_path),
+        adapters={
+            "browser": browser,
+            "mpv": mpv,
+            "potplayer": pot,
+            "mpc": mpc,
+            "vlc": vlc,
+            "kodi": kodi,
+            "process": process_adapter,
+            "keysim": keysim,
+        },
+        input_ctrl=inp,
+        process_audio_ctrl=proc_audio,
+        process_backend=proc_backend,
+    )
+
+    assert mgr.browser_adapter is browser
+    assert mgr.process_adapter is process_adapter
+
+    # Priority progression: keysim -> kodi -> vlc -> mpc -> potplayer -> mpv -> browser(ext)
+    assert mgr.get_active().name == "keysim"
+    kodi._available = True
+    assert mgr.get_active().name == "kodi"
+    vlc._available = True
+    assert mgr.get_active().name == "vlc"
+    mpc._available = True
+    assert mgr.get_active().name == "mpc"
+    pot._available = True
+    assert mgr.get_active().name == "potplayer"
+    mpv._available = True
+    assert mgr.get_active().name == "mpv"
+
+    # Browser extension connected takes top auto priority
+    browser.attach_extension(lambda _m: None)
+    browser.handle_extension_state({"connected": True, "title": "Bilibili Video"})
+    assert mgr.get_active().name == "browser"
+
+    state = await mgr.get_state()
+    assert state["adapter"] == "browser"
+    assert state["browserExtensionConnected"] is True
+    assert state["targetProcess"] is None
+
+    # list_processes & select_process binding via execute()
+    procs = mgr.list_processes()
+    assert [p["exeName"] for p in procs] == ["dandanplay.exe", "msedge.exe"]
+
+    bind_res = await mgr.execute(
+        "select_process", {"pid": 6001, "hwnd": 0xA1, "exeName": "dandanplay.exe"}
+    )
+    assert bind_res["mode"] == "process"
+    assert bind_res["active"] == "process"
+    assert bind_res["selected"]["pid"] == 6001
+    assert mgr.mode == "process"
+    assert mgr.get_selected_process() is not None
+    assert mgr.get_selected_process()["exeName"] == "dandanplay.exe"  # type: ignore[index]
+
+    proc_state = await mgr.get_state()
+    assert proc_state["adapter"] == "process"
+    assert proc_state["adapterMode"] == "process"
+    assert proc_state["targetProcess"]["pid"] == 6001
+    assert proc_state["volume"] == 77
+
+    # Invalid PID raises ValueError
+    with pytest.raises(ValueError):
+        mgr.select_process(999999)
+
+    # Clearing selection resets target and switches back to auto mode
+    clear_res = await mgr.execute("select_process", {"pid": None})
+    assert clear_res["selected"] is None
+    assert clear_res["mode"] == "auto"
+    assert mgr.mode == "auto"
+    assert mgr.get_selected_process() is None
+
+    await mgr.close()
+
+
+# ---------------------------------------------------------------------------
+# 18. Regression Tests: Idle Browser Extension & Headless/Tray Process Discovery
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_idle_browser_extension_yields_auto_mode_and_reclaims_on_video(
+    tmp_path: Path,
+) -> None:
+    browser = BrowserController()
+    vlc = StubAdapter("vlc", available=True)
+    mpv = StubAdapter("mpv", available=False)
+    keysim = StubAdapter("keysim", available=True, bidirectional=False)
+
+    mgr = AdapterManager(
+        config={"adapter_mode": "auto"},
+        screenshot_dir=str(tmp_path),
+        adapters={"browser": browser, "mpv": mpv, "vlc": vlc, "keysim": keysim},
+    )
+
+    # Extension attaches on browser startup (no state yet -> available)
+    browser.attach_extension(lambda _m: None)
+    assert browser.is_extension_connected() is True
+    assert browser.is_available() is True
+    assert mgr.get_active().name == "browser"
+
+    # Extension reports connected: False (no active <video> tab) -> MUST yield to VLC/MPV!
+    browser.handle_extension_state({"connected": False, "title": ""})
+    assert browser.is_extension_connected() is True
+    assert browser.is_available() is False
+    assert mgr.get_active().name == "vlc"
+
+    state_vlc = await mgr.get_state()
+    assert state_vlc["adapter"] == "vlc"
+    assert state_vlc["browserExtensionConnected"] is True
+
+    # If MPV comes online while extension is idle, MPV takes over
+    mpv._available = True
+    assert mgr.get_active().name == "mpv"
+
+    # Once user opens a Bilibili/YouTube video tab -> connected: True reclaims auto mode!
+    browser.handle_extension_state(
+        {"connected": True, "title": "Bilibili Video", "paused": False}
+    )
+    assert browser.is_available() is True
+    assert mgr.get_active().name == "browser"
+    state_browser = await mgr.get_state()
+    assert state_browser["adapter"] == "browser"
+    assert state_browser["title"] == "Bilibili Video"
+
+    await mgr.close()
+
+
+@pytest.mark.asyncio
+async def test_running_process_fallback_for_tray_minimized_vlc_and_process_adapter(
+    tmp_path: Path,
+) -> None:
+    spy = RecordingSendInput()
+    inp = Win32Input(send_input_fn=spy)
+
+    # Simulate EnumWindows returning 0 windows (tray-minimized / other Virtual Desktop / UI-isolated)
+    # while vlc.exe (with active audio session) and multi-process chrome.exe are running!
+    proc_backend = FakeProcessBackend(
+        windows=[],
+        processes={
+            10392: ("vlc.exe", r"C:\Program Files\VideoLAN\VLC\vlc.exe"),
+            20001: ("chrome.exe", r"C:\Chrome\chrome.exe"),
+            20002: ("chrome.exe", r"C:\Chrome\chrome.exe"),
+            30001: ("musicapp.exe", r"C:\Apps\musicapp.exe"),
+            40001: ("background_helper.exe", r"C:\Apps\background_helper.exe"),
+            50001: ("svchost.exe", r"C:\Windows\System32\svchost.exe"),
+        },
+        running_processes=[
+            (10392, "vlc.exe", r"C:\Program Files\VideoLAN\VLC\vlc.exe"),
+            (20001, "chrome.exe", r"C:\Chrome\chrome.exe"),
+            (20002, "chrome.exe", r"C:\Chrome\chrome.exe"),
+            (30001, "musicapp.exe", r"C:\Apps\musicapp.exe"),
+            (40001, "background_helper.exe", r"C:\Apps\background_helper.exe"),
+            (50001, "svchost.exe", r"C:\Windows\System32\svchost.exe"),
+        ],
+    )
+    proc_audio_backend = FakeProcessAudioBackend(
+        {
+            10392: {"exe": "vlc.exe", "volume": 68, "muted": False},
+            20002: {"exe": "chrome.exe", "volume": 80, "muted": False},
+            30001: {"exe": "musicapp.exe", "volume": 55, "muted": False},
+        }
+    )
+    proc_audio = ProcessAudioController(
+        backend=proc_audio_backend,
+        system_audio=SystemAudioController(backend=FakeAudioBackend(volume=40)),
+    )
+
+    wins = list_process_windows(backend=proc_backend, audio_ctrl=proc_audio)
+    # Deduplicated 1 per exe, skipping background_helper (no audio, not player/browser) & svchost
+    assert [w.exe_name for w in wins] == ["vlc.exe", "chrome.exe", "musicapp.exe"]
+    vlc_info, chrome_info, music_info = wins
+    assert vlc_info.pid == 10392 and vlc_info.hwnd == 0 and vlc_info.has_audio_session is True
+    assert vlc_info.title == "vlc.exe"
+    # Chrome deduplicates preferring exact audio-session PID 20002!
+    assert chrome_info.pid == 20002 and chrome_info.hwnd == 0 and chrome_info.has_audio_session is True
+    assert music_info.pid == 30001 and music_info.category == "app" and music_info.has_audio_session is True
+
+    # VlcHttpController detects tray/isolated vlc.exe (hwnd=0), reads WASAPI volume, controls cleanly
+    vlc_ctrl = VlcHttpController(
+        sync_probe_fn=lambda: False,
+        input_ctrl=inp,
+        process_audio=proc_audio,
+        process_backend=proc_backend,
+        grab_fn=make_test_image,
+    )
+    assert vlc_ctrl.is_available() is True
+    vlc_state = await vlc_ctrl.get_state()
+    assert vlc_state.connected is True
+    assert vlc_state.volume == 68
+    assert vlc_state.capabilities.bidirectional is False
+
+    await vlc_ctrl.set_volume("absolute", 50)
+    await vlc_ctrl.toggle_mute()
+    await vlc_ctrl.play_pause()
+    assert proc_audio_backend.sessions[10392]["volume"] == 50
+    assert proc_audio_backend.sessions[10392]["muted"] is True
+    assert proc_backend.focused_hwnds == []  # never tried to focus hwnd=0
+    assert any(e.ki.wVk == 0x20 for e in spy.events)
+
+    # ProcessController bound to hwnd=0 live process works cleanly & detects process exit
+    proc_ctrl = ProcessController(
+        input_ctrl=inp,
+        process_audio=proc_audio,
+        process_backend=proc_backend,
+        grab_fn=make_test_image,
+    )
+    proc_ctrl.set_target(vlc_info)
+    p_state = await proc_ctrl.get_state()
+    assert p_state.connected is True
+    assert p_state.volume == 50
+    assert p_state.muted is True
+
+    await proc_ctrl.set_volume("relative", 15)
+    assert proc_audio_backend.sessions[10392]["volume"] == 65
+    await proc_ctrl.play_pause()  # does not error with hwnd=0 while process is alive
+
+    # Once process exits, ProcessController reports connected=False and refuses hotkeys
+    proc_backend.running_processes = [
+        p for p in proc_backend.running_processes if p[0] != 10392
+    ]
+    exited_state = await proc_ctrl.get_state()
+    assert exited_state.connected is False
+    with pytest.raises(AdapterError):
+        await proc_ctrl.play_pause()

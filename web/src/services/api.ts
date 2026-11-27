@@ -9,7 +9,13 @@ import type {
   HealthResponse,
   InterfacesResponse,
   NetworkInterface,
+  ProcessCategory,
+  ProcessInfo,
+  ProcessesResponse,
   QrResponse,
+  SelectProcessResponse,
+  SelectProcessTarget,
+  ThemeMode,
 } from '../types/protocol';
 
 export class ApiError extends Error {
@@ -67,6 +73,38 @@ async function requestJson<T>(
   }
 
   return parsed as T;
+}
+
+function parseProcessCategory(raw: unknown): ProcessCategory {
+  if (raw === 'player' || raw === 'browser' || raw === 'app') {
+    return raw;
+  }
+  return 'app';
+}
+
+export function parseProcessInfo(raw: unknown): ProcessInfo | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const rec = raw as Record<string, unknown>;
+  const pid = Number(rec.pid ?? 0);
+  if (!Number.isFinite(pid) || pid <= 0) return null;
+  return {
+    pid,
+    hwnd: Number(rec.hwnd ?? 0) || 0,
+    exeName: String(rec.exeName ?? rec.exe_name ?? ''),
+    exePath: String(rec.exePath ?? rec.exe_path ?? ''),
+    title: String(rec.title ?? ''),
+    category: parseProcessCategory(rec.category),
+    profile: String(rec.profile ?? 'generic'),
+    recommended: Boolean(rec.recommended ?? false),
+    hasAudioSession: Boolean(rec.hasAudioSession ?? rec.has_audio_session ?? false),
+  };
+}
+
+function parseThemeMode(raw: unknown): ThemeMode | undefined {
+  if (raw === 'system' || raw === 'light' || raw === 'dark') {
+    return raw;
+  }
+  return undefined;
 }
 
 export async function getHealth(): Promise<HealthResponse> {
@@ -174,6 +212,47 @@ export async function selectAdapter(
   });
 }
 
+export async function getProcesses(token: string | null): Promise<ProcessesResponse> {
+  const raw = await requestJson<Record<string, unknown>>('/api/processes', { token });
+  const rawList = Array.isArray(raw.processes)
+    ? raw.processes
+    : Array.isArray(raw)
+      ? raw
+      : [];
+  const processes = rawList
+    .map((item) => parseProcessInfo(item))
+    .filter((item): item is ProcessInfo => item !== null);
+  const selected = parseProcessInfo(raw.selected);
+  return { selected, processes };
+}
+
+export async function selectProcess(
+  token: string | null,
+  target: SelectProcessTarget,
+): Promise<SelectProcessResponse> {
+  const body: Record<string, unknown> = {
+    pid: target.pid,
+  };
+  if (target.hwnd !== undefined) {
+    body.hwnd = target.hwnd;
+  }
+  if (target.exeName !== undefined) {
+    body.exeName = target.exeName;
+  }
+
+  const raw = await requestJson<Record<string, unknown>>('/api/processes/select', {
+    method: 'POST',
+    token,
+    body: JSON.stringify(body),
+  });
+
+  return {
+    ok: raw.ok !== false,
+    selected: parseProcessInfo(raw.selected),
+    mode: typeof raw.mode === 'string' ? (raw.mode as AdapterMode) : undefined,
+  };
+}
+
 export async function getConfig(token: string | null): Promise<AppConfig> {
   const raw = await requestJson<Record<string, unknown>>('/api/config', { token });
   return {
@@ -187,6 +266,19 @@ export async function getConfig(token: string | null): Promise<AppConfig> {
       : Array.isArray(raw.media_dirs)
         ? raw.media_dirs.map(String)
         : [],
+    theme: parseThemeMode(raw.theme),
+    mpcUrl:
+      typeof raw.mpcUrl === 'string'
+        ? raw.mpcUrl
+        : typeof raw.mpc_url === 'string'
+          ? raw.mpc_url
+          : undefined,
+    kodiUrl:
+      typeof raw.kodiUrl === 'string'
+        ? raw.kodiUrl
+        : typeof raw.kodi_url === 'string'
+          ? raw.kodi_url
+          : undefined,
   };
 }
 
@@ -196,6 +288,9 @@ export async function patchConfig(
     skipOpSeconds: number;
     adapterMode: AdapterMode;
     preferredIp: string;
+    theme: ThemeMode;
+    mpcUrl: string;
+    kodiUrl: string;
   }>,
 ): Promise<AppConfig> {
   const body: Record<string, unknown> = {};
@@ -210,6 +305,17 @@ export async function patchConfig(
   if (patch.preferredIp !== undefined) {
     body.preferred_ip = patch.preferredIp;
     body.preferredIp = patch.preferredIp;
+  }
+  if (patch.theme !== undefined) {
+    body.theme = patch.theme;
+  }
+  if (patch.mpcUrl !== undefined) {
+    body.mpcUrl = patch.mpcUrl;
+    body.mpc_url = patch.mpcUrl;
+  }
+  if (patch.kodiUrl !== undefined) {
+    body.kodiUrl = patch.kodiUrl;
+    body.kodi_url = patch.kodiUrl;
   }
 
   const raw = await requestJson<Record<string, unknown>>('/api/config', {
@@ -231,6 +337,19 @@ export async function patchConfig(
       : Array.isArray(raw.media_dirs)
         ? raw.media_dirs.map(String)
         : [],
+    theme: parseThemeMode(raw.theme) ?? patch.theme,
+    mpcUrl:
+      typeof raw.mpcUrl === 'string'
+        ? raw.mpcUrl
+        : typeof raw.mpc_url === 'string'
+          ? raw.mpc_url
+          : patch.mpcUrl,
+    kodiUrl:
+      typeof raw.kodiUrl === 'string'
+        ? raw.kodiUrl
+        : typeof raw.kodi_url === 'string'
+          ? raw.kodi_url
+          : patch.kodiUrl,
   };
 }
 

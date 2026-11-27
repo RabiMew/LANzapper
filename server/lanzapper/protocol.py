@@ -8,7 +8,17 @@ from pydantic import BaseModel, Field
 
 WS_CLOSE_UNAUTHORIZED = 4401
 
-VALID_ADAPTER_MODES = ("auto", "mpv", "potplayer", "vlc", "keysim")
+VALID_ADAPTER_MODES = (
+    "auto",
+    "browser",
+    "mpv",
+    "potplayer",
+    "vlc",
+    "mpc",
+    "kodi",
+    "process",
+    "keysim",
+)
 VALID_POWER_ACTIONS = ("sleep", "screen_off", "shutdown")
 VALID_SLEEP_MODES = ("countdown", "after_episode", "cancel")
 
@@ -39,8 +49,9 @@ PLAYER_ACTIONS = frozenset(
     }
 )
 
-SERVER_ACTIONS = frozenset({"set_adapter", "set_sleep_timer", "get_state"})
+SERVER_ACTIONS = frozenset({"set_adapter", "select_process", "set_sleep_timer", "get_state"})
 ALL_ACTIONS = PLAYER_ACTIONS | SERVER_ACTIONS
+KNOWN_ACTIONS = ALL_ACTIONS
 
 # High-frequency pointer actions skip extra immediate full state_sync broadcasts.
 HIGH_FREQUENCY_ACTIONS = frozenset({"mouse_move", "mouse_scroll"})
@@ -63,6 +74,22 @@ class SelectAdapterRequest(BaseModel):
     """Request body for POST /api/adapters/select."""
 
     mode: str = Field(..., min_length=1, max_length=32)
+
+
+class SelectProcessRequest(BaseModel):
+    """Request body for POST /api/processes/select."""
+
+    pid: int | None = None
+    hwnd: int | None = None
+    exeName: str | None = None
+    exe_name: str | None = None
+
+    def resolved_exe_name(self) -> str | None:
+        raw = self.exeName if self.exeName is not None else self.exe_name
+        if raw is None:
+            return None
+        cleaned = str(raw).strip()
+        return cleaned or None
 
 
 class SleepTimerRequest(BaseModel):

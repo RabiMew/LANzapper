@@ -12,17 +12,56 @@ from .base import (
     PlayerController,
     UnsupportedActionError,
 )
+from .browser import BrowserController
 from .keysim import KeySimController
+from .kodi import DEFAULT_KODI_URL, KodiController
+from .mpc import DEFAULT_MPC_URL, MpcHcController
 from .mpv_ipc import DEFAULT_MPV_PIPE, MpvIpcController
 from .potplayer import PotPlayerController
+from .process import ProcessController
 from .vlc import DEFAULT_VLC_URL, VlcHttpController
-from .win32_audio import SystemAudioController
+from .win32_audio import ProcessAudioController, SystemAudioController
 from .win32_input import Win32Input
+from .win32_process import (
+    ProcessWindowInfo,
+    RealWin32ProcessBackend,
+    Win32ProcessBackend,
+    classify_process,
+    list_process_windows,
+)
 
 logger = logging.getLogger(__name__)
 
-VALID_MODES: tuple[str, ...] = ("auto", "keysim", "mpv", "potplayer", "vlc")
-AUTO_PRIORITY: tuple[str, ...] = ("mpv", "potplayer", "vlc", "keysim")
+VALID_MODES: tuple[str, ...] = (
+    "auto",
+    "browser",
+    "mpv",
+    "potplayer",
+    "vlc",
+    "mpc",
+    "kodi",
+    "process",
+    "keysim",
+)
+AUTO_PRIORITY: tuple[str, ...] = (
+    "browser",
+    "mpv",
+    "potplayer",
+    "mpc",
+    "vlc",
+    "kodi",
+    "keysim",
+)
+LIST_ORDER: tuple[str, ...] = (
+    "browser",
+    "mpv",
+    "potplayer",
+    "mpc",
+    "vlc",
+    "kodi",
+    "process",
+    "keysim",
+)
 
 
 def _cfg_get(config: Any, *keys: str, default: Any = None) -> Any:
@@ -48,7 +87,7 @@ def _extract_track_id(payload: dict[str, Any]) -> int:
 
 
 class AdapterManager:
-    """Manages player adapters, auto-selection, and direct Win32 input routing."""
+    """Manages player adapters, auto-selection, process binding, and direct Win32 input."""
 
     def __init__(
         self,
@@ -59,6 +98,8 @@ class AdapterManager:
         adapters: dict[str, PlayerController] | None = None,
         input_ctrl: Win32Input | None = None,
         audio_ctrl: SystemAudioController | None = None,
+        process_audio_ctrl: ProcessAudioController | None = None,
+        process_backend: Win32ProcessBackend | None = None,
     ) -> None:
         self._config = config or {}
         self._file_nav_callback = file_nav_callback
@@ -69,10 +110,17 @@ class AdapterManager:
         cfg_screenshot_dir = _cfg_get(
             config, "screenshot_dir", "screenshotDir", default=default_screenshots
         )
-        self._screenshot_dir = str(screenshot_dir or cfg_screenshot_dir or default_screenshots)
+        self._screenshot_dir = str(
+            screenshot_dir or cfg_screenshot_dir or default_screenshots
+        )
 
         self._input = input_ctrl or Win32Input()
         self._audio = audio_ctrl or SystemAudioController(fallback_input=self._input)
+        self._process_audio = process_audio_ctrl or ProcessAudioController(
+            system_audio=self._audio,
+            fallback_input=self._input,
+        )
+        self._process_backend = process_backend or RealWin32ProcessBackend()
 
         if adapters is not None:
             self._adapters: dict[str, PlayerController] = dict(adapters)
@@ -86,21 +134,59 @@ class AdapterManager:
             vlc_password = str(
                 _cfg_get(config, "vlc_password", "vlcPassword", default="")
             )
+            mpc_url = str(
+                _cfg_get(config, "mpc_url", "mpcUrl", default=DEFAULT_MPC_URL)
+            )
+            kodi_url = str(
+                _cfg_get(config, "kodi_url", "kodiUrl", default=DEFAULT_KODI_URL)
+            )
+            kodi_username = str(
+                _cfg_get(config, "kodi_username", "kodiUsername", default="")
+            )
+            kodi_password = str(
+                _cfg_get(config, "kodi_password", "kodiPassword", default="")
+            )
             use_media_keys = bool(
                 _cfg_get(config, "use_media_keys", "useMediaKeys", default=False)
             )
 
             self._adapters = {
+                "browser": BrowserController(
+                    input_ctrl=self._input,
+                    process_audio=self._process_audio,
+                    process_backend=self._process_backend,
+                    file_nav_callback=file_nav_callback,
+                ),
                 "mpv": MpvIpcController(
                     pipe_path=mpv_pipe,
                     file_nav_callback=file_nav_callback,
+                    input_ctrl=self._input,
+                    process_audio=self._process_audio,
+                    process_backend=self._process_backend,
                 ),
                 "potplayer": PotPlayerController(
                     file_nav_callback=file_nav_callback,
                 ),
+                "mpc": MpcHcController(
+                    base_url=mpc_url,
+                ),
                 "vlc": VlcHttpController(
                     base_url=vlc_url,
                     password=vlc_password,
+                    input_ctrl=self._input,
+                    process_audio=self._process_audio,
+                    process_backend=self._process_backend,
+                ),
+                "kodi": KodiController(
+                    base_url=kodi_url,
+                    username=kodi_username,
+                    password=kodi_password,
+                ),
+                "process": ProcessController(
+                    input_ctrl=self._input,
+                    process_audio=self._process_audio,
+                    process_backend=self._process_backend,
+                    file_nav_callback=file_nav_callback,
                 ),
                 "keysim": KeySimController(
                     input_ctrl=self._input,
@@ -130,6 +216,122 @@ class AdapterManager:
     @property
     def input_controller(self) -> Win32Input:
         return self._input
+
+    @property
+    def browser_adapter(self) -> BrowserController | None:
+        adapter = self._adapters.get("browser")
+        return adapter if isinstance(adapter, BrowserController) else adapter  # type: ignore[return-value]
+
+    @property
+    def process_adapter(self) -> ProcessController | None:
+        adapter = self._adapters.get("process")
+        return adapter if isinstance(adapter, ProcessController) else adapter  # type: ignore[return-value]
+
+    # ------------------------------------------------------------------
+    # Process Picker Helpers
+    # ------------------------------------------------------------------
+
+    def list_processes(self) -> list[dict[str, Any]]:
+        """Discover visible PC application windows sorted by player/browser/audio priority."""
+        windows = list_process_windows(
+            backend=self._process_backend,
+            audio_ctrl=self._process_audio,
+        )
+        return [win.to_dict() for win in windows]
+
+    def get_selected_process(self) -> dict[str, Any] | None:
+        proc_adapter = self.process_adapter
+        if proc_adapter is not None and hasattr(proc_adapter, "get_target_dict"):
+            return proc_adapter.get_target_dict()
+        return None
+
+    def select_process(
+        self,
+        pid: int | None,
+        hwnd: int | None = None,
+        exe_name: str | None = None,
+    ) -> dict[str, Any]:
+        """Bind a PC process/window as target (mode='process') or clear when pid is None."""
+        proc_adapter = self.process_adapter
+        if proc_adapter is None or not hasattr(proc_adapter, "set_target"):
+            raise ValueError("Process adapter is not registered")
+
+        if pid is None:
+            proc_adapter.set_target(None)
+            self._mode = "auto"
+            active = self.get_active()
+            return {"selected": None, "mode": self._mode, "active": active.name}
+
+        pid_int = int(pid)
+        if pid_int <= 0:
+            raise ValueError(f"Invalid process id: {pid!r}")
+        hwnd_int = int(hwnd) if hwnd is not None else None
+        exe_clean = (exe_name or "").strip()
+
+        windows = list_process_windows(
+            backend=self._process_backend,
+            audio_ctrl=self._process_audio,
+        )
+        matched: ProcessWindowInfo | None = None
+        if hwnd_int:
+            for win in windows:
+                if win.pid == pid_int and win.hwnd == hwnd_int:
+                    matched = win
+                    break
+        if matched is None:
+            for win in windows:
+                if win.pid == pid_int:
+                    if not exe_clean or win.exe_name.lower() == exe_clean.lower():
+                        matched = win
+                        break
+        if matched is None and hwnd_int:
+            for win in windows:
+                if win.hwnd == hwnd_int:
+                    matched = win
+                    break
+
+        if matched is None:
+            # Allow explicit binding if the HWND is live or process info resolves
+            proc_exe, proc_path = self._process_backend.get_process_info(pid_int)
+            resolved_exe = exe_clean or proc_exe
+            live_hwnd = (
+                hwnd_int
+                if hwnd_int and self._process_backend.is_window(hwnd_int)
+                else 0
+            )
+            if not live_hwnd and not resolved_exe:
+                raise ValueError(
+                    f"Process {pid_int} not found or has no visible window"
+                )
+            title = (
+                self._process_backend.get_window_text(live_hwnd) if live_hwnd else ""
+            )
+            category, profile, recommended = classify_process(resolved_exe)
+            audio_pids = self._process_audio.list_audio_session_pids()
+            matched = ProcessWindowInfo(
+                pid=pid_int,
+                hwnd=live_hwnd,
+                exe_name=resolved_exe or f"pid-{pid_int}",
+                exe_path=proc_path,
+                title=title,
+                category=category,
+                profile=profile,
+                recommended=recommended,
+                has_audio_session=pid_int in audio_pids,
+            )
+
+        proc_adapter.set_target(matched)
+        self._mode = "process"
+        active = self.get_active()
+        return {
+            "selected": matched.to_dict(),
+            "mode": self._mode,
+            "active": active.name,
+        }
+
+    # ------------------------------------------------------------------
+    # Adapter Selection & State
+    # ------------------------------------------------------------------
 
     def set_mode(self, mode: str) -> dict[str, Any]:
         normalized = str(mode or "").strip().lower()
@@ -164,7 +366,7 @@ class AdapterManager:
     def list_adapters(self) -> list[dict[str, Any]]:
         active = self.get_active()
         items: list[dict[str, Any]] = []
-        for name in AUTO_PRIORITY:
+        for name in LIST_ORDER:
             adapter = self._adapters.get(name)
             if adapter is None:
                 continue
@@ -194,7 +396,19 @@ class AdapterManager:
         ):
             state = await self._adapters["keysim"].get_state()
         state.adapter_mode = self._mode
-        return state.to_dict()
+        data = state.to_dict()
+        data["targetProcess"] = self.get_selected_process()
+        browser = self.browser_adapter
+        data["browserExtensionConnected"] = (
+            bool(browser.is_extension_connected())
+            if browser is not None and hasattr(browser, "is_extension_connected")
+            else False
+        )
+        return data
+
+    # ------------------------------------------------------------------
+    # Command Execution
+    # ------------------------------------------------------------------
 
     async def execute(
         self, action: str, payload: dict[str, Any] | None = None
@@ -229,13 +443,26 @@ class AdapterManager:
         if act == "send_key":
             key = str(data.get("key", ""))
             raw_mods = data.get("modifiers")
-            modifiers = [str(m) for m in raw_mods] if isinstance(raw_mods, list) else None
+            modifiers = (
+                [str(m) for m in raw_mods] if isinstance(raw_mods, list) else None
+            )
             await asyncio.to_thread(self._input.send_key, key, modifiers)
             return {"action": act, "key": key}
 
         if act == "set_adapter":
             mode = str(data.get("mode", "auto"))
             return await asyncio.to_thread(self.set_mode, mode)
+
+        if act == "select_process":
+            raw_pid = data.get("pid")
+            pid = int(raw_pid) if raw_pid is not None else None
+            raw_hwnd = data.get("hwnd")
+            hwnd = int(raw_hwnd) if raw_hwnd is not None else None
+            raw_exe = data.get("exeName", data.get("exe_name"))
+            exe_name = str(raw_exe) if raw_exe is not None else None
+            return await asyncio.to_thread(
+                self.select_process, pid, hwnd=hwnd, exe_name=exe_name
+            )
 
         # Player controller actions
         active = await asyncio.to_thread(self.get_active)
@@ -316,8 +543,12 @@ class AdapterManager:
 
         if act == "screenshot":
             result = await active.screenshot(self._screenshot_dir)
-            filename = str(result.get("filename") or os.path.basename(str(result.get("path", ""))))
-            path = str(result.get("path") or os.path.join(self._screenshot_dir, filename))
+            filename = str(
+                result.get("filename") or os.path.basename(str(result.get("path", "")))
+            )
+            path = str(
+                result.get("path") or os.path.join(self._screenshot_dir, filename)
+            )
             if not filename:
                 raise AdapterError("Screenshot adapter did not return a valid filename")
             return {

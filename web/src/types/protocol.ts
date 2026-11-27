@@ -1,7 +1,60 @@
-export type AdapterId = 'mpv' | 'potplayer' | 'vlc' | 'keysim' | string;
-export type AdapterMode = 'auto' | 'mpv' | 'potplayer' | 'vlc' | 'keysim';
+export type ThemeMode = 'system' | 'light' | 'dark';
+export type ResolvedTheme = 'light' | 'dark';
+
+export type AdapterId =
+  | 'browser'
+  | 'mpv'
+  | 'potplayer'
+  | 'vlc'
+  | 'mpc'
+  | 'kodi'
+  | 'process'
+  | 'keysim'
+  | string;
+
+export type AdapterMode =
+  | 'auto'
+  | 'browser'
+  | 'mpv'
+  | 'potplayer'
+  | 'vlc'
+  | 'mpc'
+  | 'kodi'
+  | 'process'
+  | 'keysim';
+
 export type PowerAction = 'sleep' | 'screen_off' | 'shutdown';
 export type SleepTimerMode = 'countdown' | 'after_episode' | 'cancel';
+export type ProcessCategory = 'player' | 'browser' | 'app';
+
+export interface ProcessInfo {
+  pid: number;
+  hwnd: number;
+  exeName: string;
+  exePath: string;
+  title: string;
+  category: ProcessCategory;
+  profile: string;
+  recommended: boolean;
+  hasAudioSession: boolean;
+}
+
+export interface ProcessesResponse {
+  selected: ProcessInfo | null;
+  processes: ProcessInfo[];
+}
+
+export interface SelectProcessTarget {
+  pid: number | null;
+  hwnd?: number | null;
+  exeName?: string | null;
+}
+
+export interface SelectProcessResponse {
+  ok: boolean;
+  selected: ProcessInfo | null;
+  mode?: AdapterMode;
+}
 
 export interface TrackInfo {
   id: number;
@@ -43,6 +96,8 @@ export interface PlayerState {
   audioTracks: TrackInfo[];
   capabilities: AdapterCapabilities;
   sleepTimer: SleepTimerState;
+  targetProcess?: ProcessInfo | null;
+  browserExtensionConnected?: boolean;
 }
 
 export const DEFAULT_PLAYER_STATE: PlayerState = {
@@ -74,6 +129,8 @@ export const DEFAULT_PLAYER_STATE: PlayerState = {
     remainingSeconds: 0,
     powerAction: 'sleep',
   },
+  targetProcess: null,
+  browserExtensionConnected: false,
 };
 
 export type ConnectionStatus =
@@ -107,6 +164,7 @@ export type CommandAction =
   | 'send_key'
   | 'open_file'
   | 'set_adapter'
+  | 'select_process'
   | 'set_sleep_timer'
   | 'get_state';
 
@@ -194,6 +252,9 @@ export interface AppConfig {
   requireAuth: boolean;
   port: number;
   mediaDirs: string[];
+  theme?: ThemeMode;
+  mpcUrl?: string;
+  kodiUrl?: string;
 }
 
 export interface FileEntry {

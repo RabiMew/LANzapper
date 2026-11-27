@@ -40,7 +40,7 @@ export function TrackSheet({
             hapticTap(14);
             void onSendCommand(isSubtitle ? 'cycle_subtitle' : 'cycle_audio');
           }}
-          className="tactile flex h-12 w-full items-center justify-center gap-2 rounded-2xl border border-indigo-400/35 bg-indigo-500/15 text-sm font-medium text-indigo-200"
+          className="tactile flex h-12 w-full items-center justify-center gap-2 rounded-2xl border border-indigo-500/35 bg-indigo-50 text-sm font-medium text-indigo-700 dark:border-indigo-400/35 dark:bg-indigo-500/15 dark:text-indigo-200"
         >
           <RefreshCw className="h-4 w-4" />
           <span>{isSubtitle ? '快速循环切换下一条字幕' : '快速循环切换下一条音轨'}</span>
@@ -48,10 +48,10 @@ export function TrackSheet({
 
         {/* Subtitle Delay Controls */}
         {isSubtitle && (
-          <div className="rounded-2xl border border-white/[0.08] bg-[#121212] p-3.5">
+          <div className="rounded-2xl border border-[var(--lz-border)] bg-lz-surface p-3.5 shadow-card-subtle">
             <div className="mb-2.5 flex items-center justify-between">
-              <span className="text-xs font-medium text-zinc-300">字幕时间轴延迟</span>
-              <span className="rounded-md bg-white/[0.06] px-2 py-0.5 text-xs font-semibold tabular-nums text-indigo-300">
+              <span className="text-xs font-medium text-lz-text">字幕时间轴延迟</span>
+              <span className="rounded-md bg-lz-elevated px-2 py-0.5 text-xs font-semibold tabular-nums text-indigo-600 dark:text-indigo-300">
                 {formatDelay(subDelay)}
               </span>
             </div>
@@ -62,7 +62,7 @@ export function TrackSheet({
                   hapticTap(12);
                   void onSendCommand('adjust_subtitle_delay', { delta: -0.1 });
                 }}
-                className="tactile flex h-11 items-center justify-center rounded-xl border border-white/[0.08] bg-[#18181B] text-xs font-semibold tabular-nums text-zinc-200"
+                className="tactile flex h-11 items-center justify-center rounded-xl border border-[var(--lz-border)] bg-lz-elevated text-xs font-semibold tabular-nums text-lz-text"
               >
                 -0.1s
               </button>
@@ -72,7 +72,7 @@ export function TrackSheet({
                   hapticTap(12);
                   void onSendCommand('adjust_subtitle_delay', { delta: 0, reset: true });
                 }}
-                className="tactile flex h-11 items-center justify-center gap-1 rounded-xl border border-white/[0.08] bg-[#18181B] text-xs font-medium text-zinc-300"
+                className="tactile flex h-11 items-center justify-center gap-1 rounded-xl border border-[var(--lz-border)] bg-lz-elevated text-xs font-medium text-lz-secondary"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
                 <span>重置</span>
@@ -83,7 +83,7 @@ export function TrackSheet({
                   hapticTap(12);
                   void onSendCommand('adjust_subtitle_delay', { delta: 0.1 });
                 }}
-                className="tactile flex h-11 items-center justify-center rounded-xl border border-white/[0.08] bg-[#18181B] text-xs font-semibold tabular-nums text-zinc-200"
+                className="tactile flex h-11 items-center justify-center rounded-xl border border-[var(--lz-border)] bg-lz-elevated text-xs font-semibold tabular-nums text-lz-text"
               >
                 +0.1s
               </button>
@@ -93,11 +93,11 @@ export function TrackSheet({
 
         {/* Track List */}
         <div>
-          <p className="mb-2 text-xs font-medium text-zinc-400">
+          <p className="mb-2 text-xs font-medium text-lz-secondary">
             可用轨道 ({tracks.length})
           </p>
           {tracks.length === 0 ? (
-            <div className="rounded-2xl border border-white/[0.06] bg-[#121212] p-4 text-center text-xs text-zinc-500">
+            <div className="rounded-2xl border border-[var(--lz-border)] bg-lz-surface p-4 text-center text-xs text-lz-muted">
               当前适配器未上报轨道列表，可使用上方按钮循环切换。
             </div>
           ) : (
@@ -115,8 +115,8 @@ export function TrackSheet({
                   }}
                   className={`tactile flex min-h-[48px] w-full items-center justify-between gap-3 rounded-2xl border px-4 py-2.5 text-left ${
                     track.selected
-                      ? 'border-indigo-400/45 bg-indigo-500/15 text-indigo-200'
-                      : 'border-white/[0.08] bg-[#121212] text-zinc-200'
+                      ? 'border-indigo-500/45 bg-indigo-50 text-indigo-700 dark:border-indigo-400/45 dark:bg-indigo-500/15 dark:text-indigo-200'
+                      : 'border-[var(--lz-border)] bg-lz-surface text-lz-text shadow-card-subtle'
                   }`}
                 >
                   <div className="min-w-0">
@@ -124,10 +124,12 @@ export function TrackSheet({
                       {track.title || `轨道 #${track.id}`}
                     </p>
                     {track.lang && (
-                      <p className="text-[11px] uppercase text-zinc-400">{track.lang}</p>
+                      <p className="text-[11px] uppercase text-lz-secondary">{track.lang}</p>
                     )}
                   </div>
-                  {track.selected && <Check className="h-4 w-4 shrink-0 text-indigo-300" />}
+                  {track.selected && (
+                    <Check className="h-4 w-4 shrink-0 text-indigo-600 dark:text-indigo-300" />
+                  )}
                 </button>
               ))}
             </div>

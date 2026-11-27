@@ -37,12 +37,12 @@ export function SpeedSheet({
               }}
               className={`tactile flex h-14 flex-col items-center justify-center rounded-2xl border text-sm font-semibold tabular-nums ${
                 active
-                  ? 'border-indigo-400/50 bg-indigo-500/20 text-indigo-200 shadow-violet-glow'
-                  : 'border-white/[0.08] bg-[#121212] text-zinc-200'
+                  ? 'border-indigo-500/50 bg-indigo-50 text-indigo-700 shadow-violet-glow dark:border-indigo-400/50 dark:bg-indigo-500/20 dark:text-indigo-200'
+                  : 'border-[var(--lz-border)] bg-lz-surface text-lz-text shadow-card-subtle'
               }`}
             >
               <span>{rate}x</span>
-              {rate === 1.0 && <span className="text-[10px] font-normal text-zinc-400">标准</span>}
+              {rate === 1.0 && <span className="text-[10px] font-normal text-lz-secondary">标准</span>}
             </button>
           );
         })}

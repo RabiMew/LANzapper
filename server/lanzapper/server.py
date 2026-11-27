@@ -37,6 +37,7 @@ from lanzapper.protocol import (
     AuthVerifyRequest,
     SelectAdapterRequest,
     SelectInterfaceRequest,
+    SelectProcessRequest,
     SleepTimerRequest,
     make_command_result,
     make_pong,
@@ -154,6 +155,39 @@ def _extract_active_adapter_name(adapter_manager: Any, fallback_state: dict[str,
     return "keysim"
 
 
+def _get_browser_adapter(adapter_manager: Any) -> Any | None:
+    browser_adp = getattr(adapter_manager, "browser_adapter", None)
+    if browser_adp is not None:
+        return browser_adp
+    adapters_map = getattr(adapter_manager, "_adapters", None)
+    if isinstance(adapters_map, dict):
+        return adapters_map.get("browser")
+    return None
+
+
+def _list_processes_sync(adapter_manager: Any) -> list[dict[str, Any]]:
+    if hasattr(adapter_manager, "list_processes"):
+        try:
+            result = adapter_manager.list_processes()
+            if isinstance(result, list):
+                return result
+        except Exception as exc:
+            logger.warning("Failed to enumerate processes: %s", exc)
+    return []
+
+
+def _get_selected_process_sync(adapter_manager: Any) -> dict[str, Any] | None:
+    if hasattr(adapter_manager, "get_selected_process"):
+        try:
+            selected = adapter_manager.get_selected_process()
+            if isinstance(selected, dict):
+                return selected
+            return None
+        except Exception as exc:
+            logger.warning("Failed to read selected process: %s", exc)
+    return None
+
+
 def _normalize_adapters_payload(adapter_manager: Any, config: AppConfig) -> dict[str, Any]:
     raw = adapter_manager.list_adapters()
     mode = getattr(adapter_manager, "mode", config.adapter_mode)
@@ -228,6 +262,7 @@ def create_app(
     adapters = adapter_manager if adapter_manager is not None else _default_adapter_manager(cfg)
     file_browser = MediaFileBrowser(cfg.media_dirs)
     ws_hub = WebSocketHub()
+    extension_hub = WebSocketHub()
 
     async def get_merged_state() -> dict[str, Any]:
         raw_state = await _maybe_await(adapters.get_state())
@@ -238,6 +273,14 @@ def create_app(
         else:
             state = {}
         state.setdefault("adapterMode", getattr(adapters, "mode", cfg.adapter_mode))
+        if "targetProcess" not in state and hasattr(adapters, "get_selected_process"):
+            with contextlib.suppress(Exception):
+                state["targetProcess"] = adapters.get_selected_process()
+        if "browserExtensionConnected" not in state:
+            browser_adp = _get_browser_adapter(adapters)
+            if browser_adp is not None and hasattr(browser_adp, "is_extension_connected"):
+                with contextlib.suppress(Exception):
+                    state["browserExtensionConnected"] = bool(browser_adp.is_extension_connected())
         state["sleepTimer"] = power.get_status()
         return state
 
@@ -293,6 +336,7 @@ def create_app(
             with contextlib.suppress(asyncio.CancelledError):
                 await bg_task
             await ws_hub.close_all()
+            await extension_hub.close_all()
             if hasattr(adapters, "close"):
                 with contextlib.suppress(Exception):
                     await _maybe_await(adapters.close())
@@ -314,6 +358,7 @@ def create_app(
     app.state.adapter_manager = adapters
     app.state.file_browser = file_browser
     app.state.ws_hub = ws_hub
+    app.state.extension_hub = extension_hub
     app.state.get_connect_url = get_current_connect_url
     app.state.broadcast_state_now = broadcast_state_now
 
@@ -336,6 +381,44 @@ def create_app(
         if inspect.iscoroutinefunction(set_mode_fn):
             return await set_mode_fn(mode)
         return await asyncio.to_thread(set_mode_fn, mode)
+
+    async def _call_select_process(
+        pid: int | None,
+        hwnd: int | None = None,
+        exe_name: str | None = None,
+    ) -> Any:
+        if not hasattr(adapters, "select_process"):
+            raise ValueError("Process selection is not supported by the active adapter manager")
+        fn = adapters.select_process
+        if inspect.iscoroutinefunction(fn):
+            return await fn(pid=pid, hwnd=hwnd, exe_name=exe_name)
+        return await asyncio.to_thread(fn, pid=pid, hwnd=hwnd, exe_name=exe_name)
+
+    async def _apply_select_process(
+        pid: int | None,
+        hwnd: int | None = None,
+        exe_name: str | None = None,
+    ) -> tuple[dict[str, Any] | None, str]:
+        result = await _call_select_process(pid=pid, hwnd=hwnd, exe_name=exe_name)
+        clearing = pid is None and hwnd is None and not exe_name
+        if isinstance(result, dict) and result.get("mode") in VALID_ADAPTER_MODES:
+            new_mode = str(result["mode"])
+        elif clearing:
+            new_mode = "auto"
+        else:
+            mgr_mode = getattr(adapters, "mode", "process")
+            new_mode = mgr_mode if mgr_mode in VALID_ADAPTER_MODES else "process"
+
+        cfg.adapter_mode = new_mode
+        cfg.clear_ephemeral_override("adapter_mode")
+        cfg.save()
+
+        selected = await asyncio.to_thread(_get_selected_process_sync, adapters)
+        if selected is None and isinstance(result, dict):
+            candidate = result.get("selected", result.get("targetProcess"))
+            if isinstance(candidate, dict):
+                selected = candidate
+        return selected, new_mode
 
     # ------------------------------------------------------------------
     # Public REST routes
@@ -451,15 +534,46 @@ def create_app(
             "state": state,
         }
 
+    @app.get("/api/processes", dependencies=[Depends(require_auth_dep)])
+    async def api_processes() -> dict[str, Any]:
+        selected = await asyncio.to_thread(_get_selected_process_sync, adapters)
+        processes = await asyncio.to_thread(_list_processes_sync, adapters)
+        return {
+            "selected": selected,
+            "processes": processes,
+        }
+
+    @app.post("/api/processes/select", dependencies=[Depends(require_auth_dep)])
+    async def api_processes_select(body: SelectProcessRequest) -> dict[str, Any]:
+        exe_name = body.resolved_exe_name()
+        try:
+            selected, new_mode = await _apply_select_process(
+                pid=body.pid,
+                hwnd=body.hwnd,
+                exe_name=exe_name,
+            )
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        state = await broadcast_state_now()
+        return {
+            "ok": True,
+            "selected": selected,
+            "mode": new_mode,
+            "state": state,
+        }
+
     @app.get("/api/config", dependencies=[Depends(require_auth_dep)])
     async def api_get_config() -> dict[str, Any]:
-        return cfg.to_api_dict()
+        return cfg.to_public_dict()
 
     @app.patch("/api/config", dependencies=[Depends(require_auth_dep)])
     async def api_patch_config(patch: dict[str, Any]) -> dict[str, Any]:
         prev_mode = cfg.adapter_mode
         prev_dirs = list(cfg.media_dirs)
         prev_screenshot_dir = cfg.screenshot_dir
+        prev_mpc_url = cfg.mpc_url
+        prev_kodi_url = cfg.kodi_url
         try:
             cfg.apply_patch(patch)
         except (ValueError, TypeError) as exc:
@@ -471,13 +585,21 @@ def create_app(
         if cfg.screenshot_dir != prev_screenshot_dir and hasattr(adapters, "screenshot_dir"):
             with contextlib.suppress(Exception):
                 adapters.screenshot_dir = cfg.screenshot_dir
+        if (cfg.mpc_url != prev_mpc_url or cfg.kodi_url != prev_kodi_url) and hasattr(adapters, "_adapters"):
+            with contextlib.suppress(Exception):
+                adp_map = getattr(adapters, "_adapters", {})
+                if isinstance(adp_map, dict):
+                    if cfg.mpc_url != prev_mpc_url and "mpc" in adp_map and hasattr(adp_map["mpc"], "base_url"):
+                        adp_map["mpc"].base_url = cfg.mpc_url.rstrip("/")
+                    if cfg.kodi_url != prev_kodi_url and "kodi" in adp_map and hasattr(adp_map["kodi"], "base_url"):
+                        adp_map["kodi"].base_url = cfg.kodi_url.rstrip("/")
         if cfg.adapter_mode != prev_mode:
             with contextlib.suppress(Exception):
                 await _call_set_mode(cfg.adapter_mode)
             await broadcast_state_now()
 
         cfg.save()
-        return cfg.to_api_dict()
+        return cfg.to_public_dict()
 
     @app.get("/api/files", dependencies=[Depends(require_auth_dep)])
     async def api_files(path: str | None = Query(default=None)) -> dict[str, Any]:
@@ -533,7 +655,100 @@ def create_app(
         return status
 
     # ------------------------------------------------------------------
-    # WebSocket /ws?token=...
+    # WebSocket /ws/extension?token=... (Browser Extension MV3 Bridge)
+    # ------------------------------------------------------------------
+    @app.websocket("/ws/extension")
+    async def extension_websocket_endpoint(websocket: WebSocket) -> None:
+        query_token = websocket.query_params.get("token")
+        header_token = websocket.headers.get("x-lanzapper-token")
+        authorization = websocket.headers.get("authorization")
+        candidate = auth.extract_token(
+            query_token=query_token,
+            header_token=header_token,
+            authorization=authorization,
+        )
+
+        await websocket.accept()
+        if not auth.verify_token(candidate):
+            await websocket.close(code=WS_CLOSE_UNAUTHORIZED, reason="Unauthorized")
+            return
+
+        browser_adapter = _get_browser_adapter(adapters)
+        if browser_adapter is None:
+            await websocket.close(code=1011, reason="Browser adapter unavailable")
+            return
+
+        send_lock = asyncio.Lock()
+
+        async def send_fn(message: dict[str, Any]) -> None:
+            async with send_lock:
+                await websocket.send_json(message)
+
+        await extension_hub.register(websocket)
+        try:
+            await _maybe_await(browser_adapter.attach_extension(send_fn))
+            await broadcast_state_now()
+
+            while True:
+                raw_text = await websocket.receive_text()
+                try:
+                    msg = json.loads(raw_text)
+                except json.JSONDecodeError:
+                    continue
+
+                if not isinstance(msg, dict):
+                    continue
+
+                msg_type = msg.get("type")
+                if msg_type == "ping":
+                    async with send_lock:
+                        await websocket.send_json(make_pong(msg.get("ts")))
+                    continue
+
+                if msg_type == "extension_hello":
+                    logger.info(
+                        "Browser extension hello: browser=%s version=%s",
+                        msg.get("browser"),
+                        msg.get("version"),
+                    )
+                    if hasattr(browser_adapter, "handle_extension_hello"):
+                        with contextlib.suppress(Exception):
+                            await _maybe_await(browser_adapter.handle_extension_hello(msg))
+                    await broadcast_state_now()
+                    continue
+
+                if msg_type == "extension_state":
+                    payload = msg.get("payload")
+                    if isinstance(payload, dict):
+                        await _maybe_await(browser_adapter.handle_extension_state(payload))
+                        await broadcast_state_now()
+                    continue
+
+                if msg_type == "extension_result":
+                    request_id = str(msg.get("requestId") or msg.get("request_id") or "")
+                    ok = bool(msg.get("ok", False))
+                    raw_data = msg.get("data")
+                    data = raw_data if isinstance(raw_data, dict) else ({} if raw_data is None else {"value": raw_data})
+                    raw_error = msg.get("error")
+                    error_str = str(raw_error) if raw_error is not None else None
+                    await _maybe_await(
+                        browser_adapter.handle_extension_result(request_id, ok, data, error_str)
+                    )
+                    continue
+
+        except WebSocketDisconnect:
+            pass
+        except Exception as exc:
+            logger.debug("Extension WebSocket closed with error: %s", exc)
+        finally:
+            await extension_hub.unregister(websocket)
+            with contextlib.suppress(Exception):
+                await _maybe_await(browser_adapter.detach_extension(send_fn))
+            with contextlib.suppress(Exception):
+                await broadcast_state_now()
+
+    # ------------------------------------------------------------------
+    # WebSocket /ws?token=... (Mobile Remote Clients)
     # ------------------------------------------------------------------
     @app.websocket("/ws")
     async def websocket_endpoint(websocket: WebSocket) -> None:
@@ -601,6 +816,19 @@ def create_app(
                         cfg.save()
                         active_name = await asyncio.to_thread(_extract_active_adapter_name, adapters)
                         data = {"mode": mode, "active": active_name}
+                    elif action == "select_process":
+                        raw_pid = payload.get("pid")
+                        pid_val = int(raw_pid) if raw_pid is not None else None
+                        raw_hwnd = payload.get("hwnd")
+                        hwnd_val = int(raw_hwnd) if raw_hwnd is not None else None
+                        raw_exe = payload.get("exeName") if "exeName" in payload else payload.get("exe_name")
+                        exe_val = str(raw_exe).strip() if raw_exe is not None and str(raw_exe).strip() else None
+                        selected, new_mode = await _apply_select_process(
+                            pid=pid_val,
+                            hwnd=hwnd_val,
+                            exe_name=exe_val,
+                        )
+                        data = {"selected": selected, "mode": new_mode}
                     elif action == "set_sleep_timer":
                         current_state = await get_merged_state()
                         data = power.configure(

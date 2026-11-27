@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <title>LANzapper Browser Bridge</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="header">
+      <div class="brand">
+        <img class="brand-icon" src="icons/icon48.png" alt="LANzapper" width="28" height="28" />
+        <div class="brand-text">
+          <h1 class="brand-title">LANzapper</h1>
+          <p class="brand-sub">浏览器视频桥接</p>
+        </div>
+      </div>
+      <div id="statusBadge" class="status-badge status-disconnected" role="status" aria-live="polite">
+        <span class="status-dot"></span>
+        <span id="statusText">未连接</span>
+      </div>
+    </header>
+
+    <div id="alertBanner" class="alert-banner hidden" role="alert"></div>
+
+    <!-- Active Video Tab Card -->
+    <section class="card video-card">
+      <div class="card-head">
+        <span class="card-label">当前控制标签页</span>
+        <button id="scanBtn" class="icon-btn" type="button" title="重新扫描视频标签页">
+          扫描
+        </button>
+      </div>
+
+      <div id="videoEmpty" class="video-empty">
+        <p class="empty-title">未检测到网页视频</p>
+        <p class="empty-hint">打开 Bilibili、YouTube、Netflix、Jellyfin 等视频页后将自动绑定</p>
+      </div>
+
+      <div id="videoInfo" class="video-info hidden">
+        <div class="video-meta-row">
+          <span id="siteBadge" class="site-badge">HTML5</span>
+          <span id="playStateBadge" class="play-badge">播放中</span>
+          <span id="speedBadge" class="meta-pill">1.0x</span>
+        </div>
+        <p id="videoTitle" class="video-title" title="">-</p>
+        <div class="progress-track" aria-hidden="true">
+          <div id="progressFill" class="progress-fill"></div>
+        </div>
+        <div class="video-stats">
+          <span id="timeLabel" class="mono">00:00 / 00:00</span>
+          <span id="volumeLabel" class="mono">音量 100%</span>
+        </div>
+      </div>
+
+      <div id="tabSelectorRow" class="tab-selector-row hidden">
+        <label class="field-label-inline" for="tabSelect">切换视频页</label>
+        <select id="tabSelect" class="select-input"></select>
+      </div>
+    </section>
+
+    <!-- Server & Auth Configuration Card -->
+    <section class="card config-card">
+      <div class="field">
+        <label class="field-label" for="serverUrlInput">PC 端服务地址</label>
+        <input
+          id="serverUrlInput"
+          class="text-input mono"
+          type="url"
+          placeholder="http://127.0.0.1:8765"
+          autocomplete="off"
+          spellcheck="false"
+        />
+      </div>
+
+      <div class="segmented" role="tablist" aria-label="鉴权方式">
+        <button id="modePinBtn" class="seg-btn active" type="button" role="tab" aria-selected="true">
+          4 位 PIN 码
+        </button>
+        <button id="modeTokenBtn" class="seg-btn" type="button" role="tab" aria-selected="false">
+          Token 直连
+        </button>
+      </div>
+
+      <div id="pinPanel" class="auth-panel">
+        <div class="field">
+          <label class="field-label" for="pinInput">输入 PC 端二维码窗口显示的 4 位 PIN</label>
+          <div class="input-row">
+            <input
+              id="pinInput"
+              class="text-input mono pin-input"
+              type="text"
+              inputmode="numeric"
+              maxlength="8"
+              placeholder="例如 1234"
+              autocomplete="off"
+            />
+            <button id="verifyPinBtn" class="btn btn-primary" type="button">
+              验证并连接
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div id="tokenPanel" class="auth-panel hidden">
+        <div class="field">
+          <label class="field-label" for="tokenInput">会话 Token（关闭鉴权时可留空）</label>
+          <div class="input-row">
+            <input
+              id="tokenInput"
+              class="text-input mono"
+              type="password"
+              placeholder="粘贴 Token"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button id="toggleTokenVisBtn" class="btn btn-ghost btn-compact" type="button" title="显示或隐藏 Token">
+              显示
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="toggle-row">
+        <div class="toggle-text">
+          <span class="toggle-title">自动连接</span>
+          <span class="toggle-desc">启动浏览器或断线后自动重连 PC 服务端</span>
+        </div>
+        <label class="switch">
+          <input id="autoConnectToggle" type="checkbox" checked />
+          <span class="slider"></span>
+        </label>
+      </div>
+
+      <div class="action-row">
+        <button id="saveConnectBtn" class="btn btn-primary flex-1" type="button">
+          保存并连接
+        </button>
+        <button id="disconnectBtn" class="btn btn-ghost" type="button">
+          断开
+        </button>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <span>v0.1.0 · 自动跟随系统主题</span>
+      <span id="tokenHint" class="mono">未保存 Token</span>
+    </footer>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -4,7 +4,9 @@ import {
   buildAuthedAssetUrl,
   getConfig,
   getHealth,
+  parseProcessInfo,
   patchConfig,
+  selectProcess,
   verifyAuth,
 } from '../services/api';
 import {
@@ -23,7 +25,9 @@ import {
   type PlayerState,
   type PowerAction,
   type ScreenshotResult,
+  type SelectProcessTarget,
   type SleepTimerMode,
+  type ThemeMode,
   type WsCommandResult,
 } from '../types/protocol';
 
@@ -110,6 +114,13 @@ export function useLanZapper() {
       },
       onStateSync: (incoming) => {
         setPlayerState((prev) => {
+          const hasTargetProcess = Object.prototype.hasOwnProperty.call(incoming, 'targetProcess');
+          const parsedTarget = hasTargetProcess
+            ? incoming.targetProcess
+              ? parseProcessInfo(incoming.targetProcess)
+              : null
+            : prev.targetProcess;
+
           const next: PlayerState = {
             ...prev,
             ...incoming,
@@ -125,6 +136,11 @@ export function useLanZapper() {
             audioTracks: Array.isArray(incoming.audioTracks)
               ? incoming.audioTracks
               : prev.audioTracks,
+            targetProcess: parsedTarget,
+            browserExtensionConnected:
+              typeof incoming.browserExtensionConnected === 'boolean'
+                ? incoming.browserExtensionConnected
+                : prev.browserExtensionConnected,
           };
           return next;
         });
@@ -316,6 +332,13 @@ export function useLanZapper() {
     [handleUnauthorized, showToast],
   );
 
+  const syncThemeConfig = useCallback((theme: ThemeMode) => {
+    if (!tokenRef.current && requireAuth) return;
+    void patchConfig(tokenRef.current, { theme }).catch(() => {
+      // Theme is always saved locally; remote sync is best-effort
+    });
+  }, [requireAuth]);
+
   const setTouchpadSensitivity = useCallback((value: number) => {
     const clamped = Math.max(0.5, Math.min(3.0, Math.round(value * 10) / 10));
     setTouchpadSensitivityState(clamped);
@@ -326,10 +349,43 @@ export function useLanZapper() {
     async (mode: AdapterMode) => {
       const res = await sendCommand('set_adapter', { mode });
       if (res?.ok) {
-        showToast(`控制模式已切换`, 'success');
+        showToast('控制模式已切换', 'success');
       }
     },
     [sendCommand, showToast],
+  );
+
+  const selectTargetProcess = useCallback(
+    async (target: SelectProcessTarget): Promise<boolean> => {
+      try {
+        const res = await selectProcess(tokenRef.current, target);
+        if (!res.ok) {
+          showToast('绑定进程失败', 'error');
+          return false;
+        }
+        setPlayerState((prev) => ({
+          ...prev,
+          targetProcess: res.selected,
+          adapterMode: res.mode ?? (target.pid === null ? 'auto' : 'process'),
+          adapter: target.pid === null ? prev.adapter : 'process',
+        }));
+        if (target.pid === null) {
+          showToast('已解除进程绑定，恢复自动模式', 'info');
+        } else {
+          const label = res.selected?.exeName || target.exeName || `PID ${target.pid}`;
+          showToast(`已绑定目标进程：${label}`, 'success');
+        }
+        return true;
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          handleUnauthorized();
+        } else {
+          showToast(err instanceof Error ? err.message : '绑定进程失败', 'error');
+        }
+        return false;
+      }
+    },
+    [handleUnauthorized, showToast],
   );
 
   const configureSleepTimer = useCallback(
@@ -383,8 +439,10 @@ export function useLanZapper() {
     reconnectNow,
     captureScreenshot,
     updateSkipOpSeconds,
+    syncThemeConfig,
     setTouchpadSensitivity,
     setAdapterMode,
+    selectTargetProcess,
     configureSleepTimer,
   };
 }

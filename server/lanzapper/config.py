@@ -13,7 +13,18 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 DEFAULT_CONFIG_PATH = Path.home() / ".lanzapper" / "config.json"
-VALID_ADAPTER_MODES = ("auto", "mpv", "potplayer", "vlc", "keysim")
+VALID_ADAPTER_MODES = (
+    "auto",
+    "browser",
+    "mpv",
+    "potplayer",
+    "vlc",
+    "mpc",
+    "kodi",
+    "process",
+    "keysim",
+)
+VALID_THEMES = ("system", "dark", "light")
 
 
 def default_media_dirs() -> list[str]:
@@ -64,9 +75,12 @@ class AppConfig:
     port: int = 8765
     skip_op_seconds: int = 85
     adapter_mode: str = "auto"
+    theme: str = "system"
     mpv_pipe: str = r"\\.\pipe\mpvsocket"
     vlc_url: str = "http://127.0.0.1:8080"
     vlc_password: str = ""
+    mpc_url: str = "http://127.0.0.1:13579"
+    kodi_url: str = "http://127.0.0.1:8080/jsonrpc"
     media_dirs: list[str] = field(default_factory=default_media_dirs)
     screenshot_dir: str = field(default_factory=default_screenshot_dir)
     require_auth: bool = True
@@ -86,6 +100,14 @@ class AppConfig:
         if mode not in VALID_ADAPTER_MODES:
             raise ValueError(f"Invalid adapter_mode: {self.adapter_mode!r}")
         self.adapter_mode = mode
+        theme_val = str(self.theme).strip().lower()
+        if theme_val not in VALID_THEMES:
+            raise ValueError(f"Invalid theme: {self.theme!r}")
+        self.theme = theme_val
+        self.mpv_pipe = str(self.mpv_pipe).strip()
+        self.vlc_url = str(self.vlc_url).strip()
+        self.mpc_url = str(self.mpc_url).strip()
+        self.kodi_url = str(self.kodi_url).strip()
         self.require_auth = _parse_bool(self.require_auth, default=True)
         self.media_dirs = [str(d) for d in self.media_dirs if str(d).strip()]
         if self.config_path is not None and not isinstance(self.config_path, Path):
@@ -98,30 +120,40 @@ class AppConfig:
             "port": self.port,
             "skip_op_seconds": self.skip_op_seconds,
             "adapter_mode": self.adapter_mode,
+            "theme": self.theme,
             "mpv_pipe": self.mpv_pipe,
             "vlc_url": self.vlc_url,
             "vlc_password": self.vlc_password,
+            "mpc_url": self.mpc_url,
+            "kodi_url": self.kodi_url,
             "media_dirs": list(self.media_dirs),
             "screenshot_dir": self.screenshot_dir,
             "require_auth": self.require_auth,
             "preferred_ip": self.preferred_ip,
         }
 
-    def to_api_dict(self) -> dict[str, Any]:
+    def to_public_dict(self) -> dict[str, Any]:
         """Serialize to camelCase dict for the HTTP REST API."""
         return {
             "host": self.host,
             "port": self.port,
             "skipOpSeconds": self.skip_op_seconds,
             "adapterMode": self.adapter_mode,
+            "theme": self.theme,
             "mpvPipe": self.mpv_pipe,
             "vlcUrl": self.vlc_url,
             "vlcPassword": self.vlc_password,
+            "mpcUrl": self.mpc_url,
+            "kodiUrl": self.kodi_url,
             "mediaDirs": list(self.media_dirs),
             "screenshotDir": self.screenshot_dir,
             "requireAuth": self.require_auth,
             "preferredIp": self.preferred_ip,
         }
+
+    def to_api_dict(self) -> dict[str, Any]:
+        """Backward-compatible alias for `to_public_dict()`."""
+        return self.to_public_dict()
 
     def apply_patch(self, patch: dict[str, Any]) -> AppConfig:
         """Apply partial updates accepting both camelCase and snake_case field names."""
@@ -133,12 +165,17 @@ class AppConfig:
             "skip_op_seconds": "skip_op_seconds",
             "adapterMode": "adapter_mode",
             "adapter_mode": "adapter_mode",
+            "theme": "theme",
             "mpvPipe": "mpv_pipe",
             "mpv_pipe": "mpv_pipe",
             "vlcUrl": "vlc_url",
             "vlc_url": "vlc_url",
             "vlcPassword": "vlc_password",
             "vlc_password": "vlc_password",
+            "mpcUrl": "mpc_url",
+            "mpc_url": "mpc_url",
+            "kodiUrl": "kodi_url",
+            "kodi_url": "kodi_url",
             "mediaDirs": "media_dirs",
             "media_dirs": "media_dirs",
             "screenshotDir": "screenshot_dir",
@@ -169,6 +206,13 @@ class AppConfig:
             self.adapter_mode = mode
             self._ephemeral_baselines.pop("adapter_mode", None)
 
+        if "theme" in normalized:
+            theme_val = str(normalized["theme"]).strip().lower()
+            if theme_val not in VALID_THEMES:
+                raise ValueError(f"Invalid theme: {theme_val!r}; expected one of {VALID_THEMES}")
+            self.theme = theme_val
+            self._ephemeral_baselines.pop("theme", None)
+
         if "mpv_pipe" in normalized:
             self.mpv_pipe = str(normalized["mpv_pipe"]).strip()
             self._ephemeral_baselines.pop("mpv_pipe", None)
@@ -180,6 +224,14 @@ class AppConfig:
         if "vlc_password" in normalized:
             self.vlc_password = str(normalized["vlc_password"])
             self._ephemeral_baselines.pop("vlc_password", None)
+
+        if "mpc_url" in normalized:
+            self.mpc_url = str(normalized["mpc_url"]).strip()
+            self._ephemeral_baselines.pop("mpc_url", None)
+
+        if "kodi_url" in normalized:
+            self.kodi_url = str(normalized["kodi_url"]).strip()
+            self._ephemeral_baselines.pop("kodi_url", None)
 
         if "media_dirs" in normalized:
             dirs = normalized["media_dirs"]
@@ -276,9 +328,12 @@ def load_config(
         "port",
         "skip_op_seconds",
         "adapter_mode",
+        "theme",
         "mpv_pipe",
         "vlc_url",
         "vlc_password",
+        "mpc_url",
+        "kodi_url",
         "media_dirs",
         "screenshot_dir",
         "require_auth",
@@ -298,12 +353,18 @@ def load_config(
             kwargs["skip_op_seconds"] = int(env["LANZAPPER_SKIP_OP_SECONDS"].strip())
         if env.get("LANZAPPER_ADAPTER_MODE"):
             kwargs["adapter_mode"] = env["LANZAPPER_ADAPTER_MODE"].strip().lower()
+        if env.get("LANZAPPER_THEME"):
+            kwargs["theme"] = env["LANZAPPER_THEME"].strip().lower()
         if env.get("LANZAPPER_MPV_PIPE"):
             kwargs["mpv_pipe"] = env["LANZAPPER_MPV_PIPE"].strip()
         if env.get("LANZAPPER_VLC_URL"):
             kwargs["vlc_url"] = env["LANZAPPER_VLC_URL"].strip()
         if "LANZAPPER_VLC_PASSWORD" in env:
             kwargs["vlc_password"] = env["LANZAPPER_VLC_PASSWORD"]
+        if env.get("LANZAPPER_MPC_URL"):
+            kwargs["mpc_url"] = env["LANZAPPER_MPC_URL"].strip()
+        if env.get("LANZAPPER_KODI_URL"):
+            kwargs["kodi_url"] = env["LANZAPPER_KODI_URL"].strip()
         if env.get("LANZAPPER_MEDIA_DIRS"):
             dirs = [d.strip() for d in env["LANZAPPER_MEDIA_DIRS"].split(os.pathsep) if d.strip()]
             if dirs:
