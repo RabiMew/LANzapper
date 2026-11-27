@@ -207,6 +207,7 @@ npm run build
 
 ```text
 LANzapper/
+├── LICENSE                     # MIT 开源许可证
 ├── pyproject.toml              # Python 包元数据与依赖定义
 ├── scripts/
 │   └── build.py                # 前端构建、静态资源内嵌与可选 PyInstaller 打包脚本
@@ -230,4 +231,4 @@ LANzapper/
 
 ## License
 
-MIT License
+本项目基于 [MIT License](LICENSE) 开源许可发布 — Copyright (c) 2026 RabiMew。
